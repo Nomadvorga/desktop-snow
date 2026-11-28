@@ -211,6 +211,10 @@ pub struct Picture {
     /// `all_changed` says the whole screen may.
     pub changed: Vec<Rect>,
     pub all_changed: bool,
+    /// Draw only one flake in this many; 0 and 1 draw them all. For finding
+    /// out what a lighter snowfall would cost without waiting for one.
+    pub one_in: usize,
+    one_in_before: usize,
     boxes: Vec<Rect>,
     boxes_before: Vec<Rect>,
 }
@@ -864,7 +868,9 @@ impl Snow {
         picture.boxes.clear();
         picture.dots.clear();
         picture.changed.clear();
-        picture.all_changed = self.rearranged;
+        let one_in = picture.one_in.max(1);
+        picture.all_changed = self.rearranged || one_in != picture.one_in_before;
+        picture.one_in_before = one_in;
         self.rearranged = false;
 
         let screen = Rect { left: 0, top: 0, right: self.width, bottom: self.height };
@@ -874,8 +880,13 @@ impl Snow {
             right: area.right.clamp(0, screen.right),
             bottom: area.bottom.clamp(0, screen.bottom),
         };
+        let mut place = 0;
         for (row, flakes) in [&self.flakes, &self.loose].into_iter().enumerate() {
             for flake in flakes {
+                place += 1;
+                if (place - 1) % one_in != 0 {
+                    continue;
+                }
                 let size = size_of_radius(flake.radius, self.scale);
                 let half = half_of_size(size, self.scale) as f32;
                 let area = clip(Rect {
@@ -1166,6 +1177,8 @@ mod tests {
         for (scale, dt) in [(1.0, DT), (1.5, 1.0 / 300.0)] {
             let mut snow = Snow::with_density(640, 360, scale, 99, 3.0);
             let mut screen = Screen::new(640, 360, scale);
+            // The second round draws every third flake only.
+            screen.picture.one_in = if scale == 1.0 { 1 } else { 3 };
             let mut whole_frames = 0;
             let mut small = 0;
             for frame in 0..1500 {
@@ -1203,6 +1216,28 @@ mod tests {
             assert_eq!(whole_frames, 3);
             assert!(small > 1400, "only {small} frames changed a small part of the screen");
         }
+    }
+
+    #[test]
+    fn drawing_one_flake_in_a_few_starts_with_a_whole_frame() {
+        let mut snow = Snow::with_density(640, 360, 1.0, 99, 3.0);
+        let mut screen = Screen::new(640, 360, 1.0);
+        screen.draw(&mut snow);
+        let all = screen.picture.dots.len();
+        snow.step(DT);
+        screen.draw(&mut snow);
+        assert!(!screen.picture.all_changed);
+
+        screen.picture.one_in = 4;
+        snow.step(DT);
+        screen.draw(&mut snow);
+        assert!(screen.picture.all_changed);
+        let some = screen.picture.dots.len();
+        assert!(some * 3 < all && some * 5 > all, "{some} of {all} flakes drawn");
+        snow.step(DT);
+        screen.draw(&mut snow);
+        assert!(!screen.picture.all_changed);
+        assert!(screen.picture.changed.len() <= some * 2);
     }
 
     #[test]

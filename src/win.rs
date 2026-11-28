@@ -138,6 +138,8 @@ struct Drawing {
     width: i32,
     height: i32,
     flakes: usize,
+    /// Changed areas in the latest frame.
+    areas: usize,
     /// Only the areas around the flakes were handed to Windows, not the
     /// whole screen.
     in_parts: bool,
@@ -159,6 +161,7 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
         width: 0,
         height: 0,
         flakes: 0,
+        areas: 0,
         in_parts: false,
     },
 });
@@ -345,7 +348,6 @@ unsafe fn draw_snow() -> Result<()> {
     let mut last = Instant::now();
     let mut frames = 0u32;
     let mut counted_from = last;
-    let mut testing = false;
 
     loop {
         let mut message = MSG::default();
@@ -353,7 +355,7 @@ unsafe fn draw_snow() -> Result<()> {
             DispatchMessageW(&message);
         }
 
-        let (paused, shake, windows_new, rate, show) = {
+        let (paused, shake, windows_new, rate, show, one_in) = {
             let mut shared = shared();
             if shared.quit {
                 break;
@@ -372,15 +374,13 @@ unsafe fn draw_snow() -> Result<()> {
             }
             let shake = std::mem::take(&mut shared.shake);
             match shared.trial.map(|trial| &TRIALS[trial]) {
-                Some(trial) => (trial.hidden, shake, windows_new, trial.rate, trial.show),
-                None => (shared.paused, shake, windows_new, RATES[shared.rate].1, Show::Parts),
+                Some(trial) => {
+                    (trial.hidden, shake, windows_new, trial.rate, trial.show, trial.one_in)
+                }
+                None => (shared.paused, shake, windows_new, RATES[shared.rate].1, Show::Parts, 1),
             }
         };
-        if testing && show == Show::Parts {
-            // Some trials leave stale pictures behind; start afresh.
-            snow.repaint_strips();
-        }
-        testing = show != Show::Parts;
+        picture.one_in = one_in;
 
         if SCREENS_CHANGED.take() && screens() != (x, y, width, height, scale) {
             (x, y, width, height, scale) = screens();
@@ -447,6 +447,7 @@ unsafe fn draw_snow() -> Result<()> {
                 width,
                 height,
                 flakes: picture.dots.len(),
+                areas: picture.changed.len(),
                 in_parts: gpu.as_ref().is_some_and(|gpu| gpu.in_parts),
             };
             frames = 0;
@@ -721,9 +722,10 @@ fn end_measure() {
 
 /// Moves a running load test along; called with every window scan.
 unsafe fn tick_measure(hwnd: HWND) {
-    let frames = shared().drawing.frames_a_second;
+    let drawing = shared().drawing;
+    let (frames, areas) = (drawing.frames_a_second, drawing.areas);
     let step = MEASURE.with_borrow_mut(|measure| match measure {
-        Some(measure) => measure.tick(processor_time().unwrap_or(0), cores(), frames),
+        Some(measure) => measure.tick(processor_time().unwrap_or(0), cores(), frames, areas),
         None => Step::Wait,
     });
     match step {

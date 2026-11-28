@@ -43,17 +43,11 @@ use crate::sim::{Picture, Rect, Snow, Sprites};
 pub enum Show {
     /// With the list of areas that changed, when that is worth it.
     Parts,
+    /// With that list however long it is. For the load test.
+    AllParts,
     /// As one whole picture.
     Whole,
-    /// Load test only: drawn in full, but handed over as if only a corner
-    /// had changed, which leaves the cost of the drawing alone.
-    Corner,
-    /// Load test only: nothing drawn and a corner handed over, which leaves
-    /// the cost of showing any frame at all.
-    CornerOnly,
 }
-
-const CORNER: [Rect; 1] = [Rect { left: 0, top: 0, right: 16, bottom: 16 }];
 
 /// Most changed areas handed to Windows with one frame. Windows copies each
 /// one between the swap chain's two buffers, so past this many the copying
@@ -84,8 +78,6 @@ pub struct Gpu {
     partial: bool,
     /// Whether the last frame was shown that way.
     pub in_parts: bool,
-    /// The first frame of a swap chain has to be a whole one.
-    shown_once: bool,
     // Kept alive for as long as the picture is on screen.
     _composition: IDCompositionDevice,
     _target: IDCompositionTarget,
@@ -204,7 +196,6 @@ impl Gpu {
             cut_outs: Vec::new(),
             partial: true,
             in_parts: false,
-            shown_once: false,
             _composition: composition,
             _target: target,
             _visual: visual,
@@ -267,9 +258,6 @@ impl Gpu {
         picture: &mut Picture,
         show: Show,
     ) -> Result<()> {
-        if show == Show::CornerOnly && self.shown_once {
-            return self.present(&CORNER);
-        }
         self.update_strips(snow)?;
         snow.picture(picture);
         if !picture.all_changed && picture.changed.is_empty() {
@@ -366,10 +354,10 @@ impl Gpu {
         // complete; the list of changed areas only tells Windows how little
         // of the desktop it has to blend again.
         let areas: &[Rect] = match show {
-            _ if picture.all_changed || !self.shown_once => &[],
+            _ if picture.all_changed => &[],
             Show::Parts if picture.changed.len() <= MOST_CHANGED_AREAS => &picture.changed,
+            Show::AllParts => &picture.changed,
             Show::Parts | Show::Whole => &[],
-            Show::Corner | Show::CornerOnly => &CORNER,
         };
         self.present(areas)
     }
@@ -395,7 +383,6 @@ impl Gpu {
             self.partial = false;
         }
         self.in_parts = false;
-        self.shown_once = true;
         self.swap_chain.Present1(1, DXGI_PRESENT(0), &DXGI_PRESENT_PARAMETERS::default()).ok()
     }
 }
