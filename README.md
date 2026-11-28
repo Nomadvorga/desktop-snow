@@ -15,7 +15,9 @@ through a pile brushes the snow off. Clicks pass through it, and it uses one sma
   second: 60 to start with, up to one for every refresh of the screen. Each
   frame costs the same, so fewer frames mean less work for the processor and
   the graphics card. Point at the tray icon to see how many frames a second
-  it really draws and how much of the processor it takes. If snow cannot start, the reason is written to
+  it really draws and how much of the processor it takes. "Test the load" in
+  the menu tries each way of drawing for a few seconds and opens a table of
+  what each one costs (`snow-load.txt`). If snow cannot start, the reason is written to
   `snow-error.txt` next to the program.
 - Build: `cargo build --release` on Windows.
 - Test: `cargo test`.

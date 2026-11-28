@@ -20,6 +20,15 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --locked
       - run: cargo build --release --locked
+      # The runner has no graphics card, so the numbers say little; this
+      # shows that the snow starts, draws every way it can and quits.
+      - name: Load test
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $snow = Start-Process -FilePath target\release\snow.exe -ArgumentList '--load-test' -PassThru
+          if (-not $snow.WaitForExit(150000)) { $snow.Kill(); Write-Output 'snow did not finish' }
+          Get-ChildItem target\release\snow-*.txt | ForEach-Object { Write-Output "--- $($_.Name)"; Get-Content $_ }
       - uses: actions/upload-artifact@v4
         with:
           name: snow

@@ -3,6 +3,8 @@
 
 #[cfg(windows)]
 mod gpu;
+#[cfg(windows)]
+mod measure;
 mod sim;
 #[cfg(windows)]
 mod win;

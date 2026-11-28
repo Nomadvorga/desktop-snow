@@ -3,7 +3,7 @@
 //! see-through, click-through, always-on-top window over the whole desktop
 //! and draws the snow into it once per screen refresh.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::fmt::Write;
 use std::os::windows::ffi::OsStrExt;
@@ -33,8 +33,8 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -43,15 +43,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadIconW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
     TrackPopupMenu, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, IDI_APPLICATION, LWA_ALPHA, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CAPTION,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, Show};
+use crate::measure::{Measure, Step, TRIALS};
 use crate::sim::{Picture, Snow, Sprites, WindowBox};
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -61,6 +62,7 @@ const CMD_QUIT: usize = 1;
 const CMD_PAUSE: usize = 2;
 const CMD_SHAKE: usize = 3;
 const CMD_AUTOSTART: usize = 4;
+const CMD_MEASURE: usize = 5;
 const CMD_AMOUNT: usize = 10;
 const CMD_WIND: usize = 20;
 const CMD_RATE: usize = 30;
@@ -122,6 +124,8 @@ struct Shared {
     shake: bool,
     paused: bool,
     quit: bool,
+    /// Index into `TRIALS` of the way of drawing the load test is trying.
+    trial: Option<usize>,
     /// What the drawing thread reports back, about once a second.
     drawing: Drawing,
 }
@@ -131,6 +135,8 @@ struct Shared {
 struct Drawing {
     frames_a_second: f32,
     screen_refreshes_a_second: f32,
+    width: i32,
+    height: i32,
     flakes: usize,
     /// Only the areas around the flakes were handed to Windows, not the
     /// whole screen.
@@ -146,9 +152,12 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
     shake: false,
     paused: false,
     quit: false,
+    trial: None,
     drawing: Drawing {
         frames_a_second: 0.0,
         screen_refreshes_a_second: 0.0,
+        width: 0,
+        height: 0,
         flakes: 0,
         in_parts: false,
     },
@@ -167,6 +176,11 @@ thread_local! {
     /// when that was and how much processor time the program had used.
     static SCANS: Cell<u32> = const { Cell::new(0) };
     static USED: Cell<Option<(Instant, u64)>> = const { Cell::new(None) };
+    /// Main thread: the load test, while one runs.
+    static MEASURE: RefCell<Option<Measure>> = const { RefCell::new(None) };
+    /// Main thread: started with `--load-test`, which runs the load test
+    /// once the snow is falling and then quits.
+    static TEST_AND_QUIT: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn run() -> Result<()> {
@@ -220,6 +234,7 @@ pub fn run() -> Result<()> {
         if autostart_enabled() {
             set_autostart(true);
         }
+        TEST_AND_QUIT.set(std::env::args().any(|argument| argument == "--load-test"));
         scan_windows();
         let tray_number = tray.0 as isize;
         let drawing = thread::spawn(move || {
@@ -330,6 +345,7 @@ unsafe fn draw_snow() -> Result<()> {
     let mut last = Instant::now();
     let mut frames = 0u32;
     let mut counted_from = last;
+    let mut testing = false;
 
     loop {
         let mut message = MSG::default();
@@ -337,7 +353,7 @@ unsafe fn draw_snow() -> Result<()> {
             DispatchMessageW(&message);
         }
 
-        let (paused, shake, windows_new, rate) = {
+        let (paused, shake, windows_new, rate, show) = {
             let mut shared = shared();
             if shared.quit {
                 break;
@@ -354,8 +370,17 @@ unsafe fn draw_snow() -> Result<()> {
             if windows_new {
                 std::mem::swap(&mut windows, &mut shared.windows);
             }
-            (shared.paused, std::mem::take(&mut shared.shake), windows_new, RATES[shared.rate].1)
+            let shake = std::mem::take(&mut shared.shake);
+            match shared.trial.map(|trial| &TRIALS[trial]) {
+                Some(trial) => (trial.hidden, shake, windows_new, trial.rate, trial.show),
+                None => (shared.paused, shake, windows_new, RATES[shared.rate].1, Show::Parts),
+            }
         };
+        if testing && show == Show::Parts {
+            // Some trials leave stale pictures behind; start afresh.
+            snow.repaint_strips();
+        }
+        testing = show != Show::Parts;
 
         if SCREENS_CHANGED.take() && screens() != (x, y, width, height, scale) {
             (x, y, width, height, scale) = screens();
@@ -400,7 +425,7 @@ unsafe fn draw_snow() -> Result<()> {
             retry_graphics = started + RETRY_GRAPHICS_AFTER;
         }
         let drawn = match gpu.as_mut() {
-            Some(gpu) => gpu.draw(&mut snow, &mut picture).is_ok(),
+            Some(gpu) => gpu.draw(&mut snow, &mut picture, show).is_ok(),
             None => true,
         };
         if !drawn {
@@ -419,6 +444,8 @@ unsafe fn draw_snow() -> Result<()> {
             shared().drawing = Drawing {
                 frames_a_second: frames as f32 / counted.as_secs_f32(),
                 screen_refreshes_a_second: refresh_rate(),
+                width,
+                height,
                 flakes: picture.dots.len(),
                 in_parts: gpu.as_ref().is_some_and(|gpu| gpu.in_parts),
             };
@@ -639,22 +666,103 @@ fn set_tip(data: &mut NOTIFYICONDATAW, text: &str) {
 /// Share of the whole processor, all cores together, that this program
 /// used since the last call, in percent. None on the first call.
 unsafe fn processor_share() -> Option<f32> {
+    let used = processor_time()?;
+    let now = Instant::now();
+    let (before, used_before) = USED.replace(Some((now, used)))?;
+    let passed = now.duration_since(before).as_secs_f32() * 1e7 * cores();
+    (passed > 0.0).then(|| (used - used_before) as f32 / passed * 100.0)
+}
+
+/// Processor time this program has used so far, on all cores together, in
+/// units of 100 nanoseconds.
+unsafe fn processor_time() -> Option<u64> {
     let mut times = [FILETIME::default(); 4];
     let [created, exited, kernel, user] = &mut times;
     GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user).ok()?;
-    // In units of 100 nanoseconds.
     let ticks = |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
-    let used = ticks(times[2]) + ticks(times[3]);
-    let now = Instant::now();
-    let (before, used_before) = USED.replace(Some((now, used)))?;
-    let cores = thread::available_parallelism().map_or(1, |cores| cores.get()) as f32;
-    let passed = now.duration_since(before).as_secs_f32() * 1e7 * cores;
-    (passed > 0.0).then(|| (used - used_before) as f32 / passed * 100.0)
+    Some(ticks(times[2]) + ticks(times[3]))
+}
+
+fn cores() -> f32 {
+    thread::available_parallelism().map_or(1, |cores| cores.get()) as f32
+}
+
+unsafe fn set_tooltip(hwnd: HWND, text: &str) {
+    let mut data = tray_icon(hwnd);
+    data.uFlags = NIF_TIP;
+    set_tip(&mut data, text);
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+}
+
+/// Starts the load test: each way of drawing in `TRIALS` for a few seconds.
+unsafe fn begin_measure(hwnd: HWND) {
+    let (drawing, amount, rate) = {
+        let shared = shared();
+        (shared.drawing, AMOUNTS[shared.amount].1, RATES[shared.rate].1)
+    };
+    let about = format!(
+        "Screen {} x {} at {:.0} Hz, {} flakes (amount {amount}), usual frame rate {rate} \
+         (0 is the screen's), {} processor cores",
+        drawing.width,
+        drawing.height,
+        drawing.screen_refreshes_a_second,
+        drawing.flakes,
+        cores()
+    );
+    MEASURE.set(Some(Measure::begin(&about)));
+    shared().trial = Some(0);
+    set_tooltip(hwnd, &format!("Snow: testing the load, step 1 of {}", TRIALS.len()));
+}
+
+fn end_measure() {
+    MEASURE.set(None);
+    shared().trial = None;
+}
+
+/// Moves a running load test along; called with every window scan.
+unsafe fn tick_measure(hwnd: HWND) {
+    let frames = shared().drawing.frames_a_second;
+    let step = MEASURE.with_borrow_mut(|measure| match measure {
+        Some(measure) => measure.tick(processor_time().unwrap_or(0), cores(), frames),
+        None => Step::Wait,
+    });
+    match step {
+        Step::Wait => {}
+        Step::Try(trial) => {
+            shared().trial = Some(trial);
+            let text = format!("Snow: testing the load, step {} of {}", trial + 1, TRIALS.len());
+            set_tooltip(hwnd, &text);
+        }
+        Step::Done(report) => {
+            end_measure();
+            set_tooltip(hwnd, "Snow");
+            // Next to the program if that folder can be written, else with
+            // the temporary files.
+            let beside = std::env::current_exe().ok().map(|exe| exe.with_file_name("snow-load.txt"));
+            let places = beside.into_iter().chain([std::env::temp_dir().join("snow-load.txt")]);
+            for place in places {
+                if std::fs::write(&place, &report).is_ok() {
+                    if !TEST_AND_QUIT.get() {
+                        let path: Vec<u16> = place.as_os_str().encode_wide().chain([0]).collect();
+                        let path = PCWSTR(path.as_ptr());
+                        ShellExecuteW(None, w!("open"), path, None, None, SW_SHOWNORMAL);
+                    }
+                    break;
+                }
+            }
+            if TEST_AND_QUIT.get() {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
 }
 
 /// Shows in the tray icon's tooltip what the snow costs: how many frames a
 /// second it draws and how much of the processor it takes.
 unsafe fn update_tooltip(hwnd: HWND) {
+    if MEASURE.with_borrow(|measure| measure.is_some()) {
+        return;
+    }
     let drawing = shared().drawing;
     let Some(share) = processor_share() else { return };
     let mut text = format!("Snow: {:.0} frames a second", drawing.frames_a_second);
@@ -663,10 +771,7 @@ unsafe fn update_tooltip(hwnd: HWND) {
     }
     let _ = write!(text, ", {share:.1}% of the processor, {} flakes", drawing.flakes);
     text.push_str(if drawing.in_parts { ", drawn in parts" } else { ", drawn whole" });
-    let mut data = tray_icon(hwnd);
-    data.uFlags = NIF_TIP;
-    set_tip(&mut data, &text);
-    let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+    set_tooltip(hwnd, &text);
 }
 
 /// A menu choice saved in the registry, or `fallback` if none or not valid.
@@ -733,10 +838,8 @@ unsafe fn set_paused(hwnd: HWND, paused: bool) {
     shared().paused = paused;
     if paused {
         let _ = KillTimer(Some(hwnd), TIMER_ID);
-        let mut data = tray_icon(hwnd);
-        data.uFlags = NIF_TIP;
-        set_tip(&mut data, "Snow: paused");
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        end_measure();
+        set_tooltip(hwnd, "Snow: paused");
         USED.set(None);
     } else {
         scan_windows();
@@ -771,6 +874,13 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_STRING, CMD_PAUSE, pause_label);
     let _ = AppendMenuW(menu, MF_STRING, CMD_SHAKE, w!("Shake snow off"));
     let _ = AppendMenuW(menu, checked(autostart), CMD_AUTOSTART, w!("Start with Windows"));
+    let measuring = MEASURE.with_borrow(|measure| measure.as_ref().map(Measure::trial));
+    let (measure_flags, measure_label) = match measuring {
+        Some(_) => (MF_STRING | MF_GRAYED, w!("Testing the load...")),
+        None if paused => (MF_STRING | MF_GRAYED, w!("Test the load (takes a minute)")),
+        None => (MF_STRING, w!("Test the load (takes a minute)")),
+    };
+    let _ = AppendMenuW(menu, measure_flags, CMD_MEASURE, measure_label);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quit snow"));
 
@@ -796,6 +906,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         }
         CMD_PAUSE => set_paused(hwnd, !paused),
         CMD_AUTOSTART => set_autostart(!autostart),
+        CMD_MEASURE => begin_measure(hwnd),
         CMD_SHAKE => shared().shake = true,
         _ if (CMD_AMOUNT..CMD_AMOUNT + AMOUNTS.len()).contains(&command) => {
             let choice = command - CMD_AMOUNT;
@@ -825,10 +936,15 @@ unsafe extern "system" fn tray_proc(
     match message {
         WM_TIMER => {
             scan_windows();
+            tick_measure(hwnd);
             let scans = SCANS.get() + 1;
             SCANS.set(scans % SCANS_PER_TOOLTIP);
             if scans == SCANS_PER_TOOLTIP {
                 update_tooltip(hwnd);
+                let untested = MEASURE.with_borrow(|measure| measure.is_none());
+                if TEST_AND_QUIT.get() && untested {
+                    begin_measure(hwnd);
+                }
             }
             LRESULT(0)
         }

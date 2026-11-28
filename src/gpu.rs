@@ -36,7 +36,24 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 
-use crate::sim::{Picture, Snow, Sprites};
+use crate::sim::{Picture, Rect, Snow, Sprites};
+
+/// How a frame is handed to Windows.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Show {
+    /// With the list of areas that changed, when that is worth it.
+    Parts,
+    /// As one whole picture.
+    Whole,
+    /// Load test only: drawn in full, but handed over as if only a corner
+    /// had changed, which leaves the cost of the drawing alone.
+    Corner,
+    /// Load test only: nothing drawn and a corner handed over, which leaves
+    /// the cost of showing any frame at all.
+    CornerOnly,
+}
+
+const CORNER: [Rect; 1] = [Rect { left: 0, top: 0, right: 16, bottom: 16 }];
 
 /// Most changed areas handed to Windows with one frame. Windows copies each
 /// one between the swap chain's two buffers, so past this many the copying
@@ -67,6 +84,8 @@ pub struct Gpu {
     partial: bool,
     /// Whether the last frame was shown that way.
     pub in_parts: bool,
+    /// The first frame of a swap chain has to be a whole one.
+    shown_once: bool,
     // Kept alive for as long as the picture is on screen.
     _composition: IDCompositionDevice,
     _target: IDCompositionTarget,
@@ -185,6 +204,7 @@ impl Gpu {
             cut_outs: Vec::new(),
             partial: true,
             in_parts: false,
+            shown_once: false,
             _composition: composition,
             _target: target,
             _visual: visual,
@@ -241,7 +261,15 @@ impl Gpu {
 
     /// Draws the snow as it is now and shows it. An error means the graphics
     /// card went away (driver update, sleep): drop this and make a new one.
-    pub unsafe fn draw(&mut self, snow: &mut Snow, picture: &mut Picture) -> Result<()> {
+    pub unsafe fn draw(
+        &mut self,
+        snow: &mut Snow,
+        picture: &mut Picture,
+        show: Show,
+    ) -> Result<()> {
+        if show == Show::CornerOnly && self.shown_once {
+            return self.present(&CORNER);
+        }
         self.update_strips(snow)?;
         snow.picture(picture);
         if !picture.all_changed && picture.changed.is_empty() {
@@ -336,14 +364,24 @@ impl Gpu {
 
         // The whole frame is drawn every time, so both buffers are always
         // complete; the list of changed areas only tells Windows how little
-        // of the desktop it has to blend again. That is where most of the
-        // graphics card's work for the snow goes.
-        let whole = DXGI_PRESENT_PARAMETERS::default();
-        if self.partial && !picture.all_changed && picture.changed.len() <= MOST_CHANGED_AREAS {
+        // of the desktop it has to blend again.
+        let areas: &[Rect] = match show {
+            _ if picture.all_changed || !self.shown_once => &[],
+            Show::Parts if picture.changed.len() <= MOST_CHANGED_AREAS => &picture.changed,
+            Show::Parts | Show::Whole => &[],
+            Show::Corner | Show::CornerOnly => &CORNER,
+        };
+        self.present(areas)
+    }
+
+    /// Shows the frame, telling Windows that only `areas` differ from the
+    /// frame before; no areas means the whole frame may.
+    unsafe fn present(&mut self, areas: &[Rect]) -> Result<()> {
+        if self.partial && !areas.is_empty() {
             let changed = DXGI_PRESENT_PARAMETERS {
-                DirtyRectsCount: picture.changed.len() as u32,
+                DirtyRectsCount: areas.len() as u32,
                 // `sim::Rect` is laid out like RECT.
-                pDirtyRects: picture.changed.as_ptr() as *mut RECT,
+                pDirtyRects: areas.as_ptr() as *mut RECT,
                 ..Default::default()
             };
             let shown = self.swap_chain.Present1(1, DXGI_PRESENT(0), &changed);
@@ -357,6 +395,7 @@ impl Gpu {
             self.partial = false;
         }
         self.in_parts = false;
-        self.swap_chain.Present1(1, DXGI_PRESENT(0), &whole).ok()
+        self.shown_once = true;
+        self.swap_chain.Present1(1, DXGI_PRESENT(0), &DXGI_PRESENT_PARAMETERS::default()).ok()
     }
 }
