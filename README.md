@@ -10,6 +10,7 @@ through a pile brushes the snow off. Clicks pass through it, and it uses one sma
 - The tray icon's menu sets how much snow falls (light to blizzard) and the
   wind, pauses the snow, shakes it off the windows, starts it with Windows,
   and quits. The amount and wind are remembered.
+- Only one copy runs at a time; starting it again does nothing.
 - Build: `cargo build --release` on Windows.
 - Test: `cargo test`.
 - Snow missing on some window, or lying in mid-air? Run `snow.exe --windows`;

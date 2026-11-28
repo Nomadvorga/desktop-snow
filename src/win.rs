@@ -9,7 +9,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, BOOL, PCWSTR, Result};
 use windows::Win32::Foundation::{
-    COLORREF, FALSE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, TRUE, WPARAM,
+    GetLastError, COLORREF, ERROR_ALREADY_EXISTS, FALSE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
+    TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -24,6 +25,7 @@ use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ,
     RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -73,6 +75,7 @@ const AMOUNT_VALUE: PCWSTR = w!("Amount");
 const WIND_VALUE: PCWSTR = w!("Wind");
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("DesktopSnow");
+const RUNNING_NAME: PCWSTR = w!("Local\\DesktopSnowRunning");
 /// Windows rounds timers up to its 15.6 ms clock, so 30 gives about 32 frames a second.
 const FRAME_MS: u32 = 30;
 /// Frames between looks at where the windows are (about ten looks a second).
@@ -108,6 +111,12 @@ pub fn run() -> Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         if std::env::args().any(|argument| argument == "--windows") {
             report_windows();
+            return Ok(());
+        }
+        // One snowfall per desktop: a second copy would only double the load.
+        // The handle is kept until the process ends, which releases the name.
+        let _running = CreateMutexW(None, false, RUNNING_NAME);
+        if GetLastError() == ERROR_ALREADY_EXISTS {
             return Ok(());
         }
 
