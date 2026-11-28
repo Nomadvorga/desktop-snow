@@ -4,9 +4,10 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fmt::Write;
+use std::os::windows::ffi::OsStrExt;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use windows::core::{w, BOOL, Result};
+use windows::core::{w, BOOL, PCWSTR, Result};
 use windows::Win32::Foundation::{
     COLORREF, FALSE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, TRUE, WPARAM,
 };
@@ -19,6 +20,10 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+};
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -28,11 +33,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, EnumWindows, GetClassNameW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible, LoadIconW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu,
-    UpdateLayeredWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, IDI_APPLICATION, MF_STRING, MSG,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP,
+    GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible,
+    KillTimer, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
+    ShowWindow, TrackPopupMenu, UpdateLayeredWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+    IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP,
     WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -43,6 +49,30 @@ const WM_TRAY: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
 const TRAY_ID: u32 = 1;
 const CMD_QUIT: usize = 1;
+const CMD_PAUSE: usize = 2;
+const CMD_SHAKE: usize = 3;
+const CMD_AUTOSTART: usize = 4;
+const CMD_AMOUNT: usize = 10;
+const CMD_WIND: usize = 20;
+
+/// Menu text and flake density, 1 being the normal amount.
+const AMOUNTS: [(PCWSTR, f32); 4] = [
+    (w!("Light snow"), 0.4),
+    (w!("Normal snow"), 1.0),
+    (w!("Heavy snow"), 2.5),
+    (w!("Blizzard"), 6.0),
+];
+/// Menu text and wind strength, 1 being a breeze.
+const WINDS: [(PCWSTR, f32); 3] =
+    [(w!("No wind"), 0.0), (w!("Breeze"), 1.0), (w!("Gale"), 8.0)];
+const DEFAULT_AMOUNT: usize = 1;
+const DEFAULT_WIND: usize = 1;
+
+const SETTINGS_KEY: PCWSTR = w!("Software\\DesktopSnow");
+const AMOUNT_VALUE: PCWSTR = w!("Amount");
+const WIND_VALUE: PCWSTR = w!("Wind");
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE: PCWSTR = w!("DesktopSnow");
 /// Windows rounds timers up to its 15.6 ms clock, so 30 gives about 32 frames a second.
 const FRAME_MS: u32 = 30;
 /// Frames between looks at where the windows are (about ten looks a second).
@@ -63,6 +93,10 @@ struct App {
     last: Instant,
     frame: u32,
     windows: Vec<WindowBox>,
+    /// Indexes into `AMOUNTS` and `WINDS`.
+    amount: usize,
+    wind: usize,
+    paused: bool,
 }
 
 thread_local! {
@@ -129,6 +163,14 @@ pub fn run() -> Result<()> {
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(1, |time| time.subsec_nanos() ^ time.as_secs() as u32);
+        let amount = saved_choice(AMOUNT_VALUE, AMOUNTS.len(), DEFAULT_AMOUNT);
+        let wind = saved_choice(WIND_VALUE, WINDS.len(), DEFAULT_WIND);
+        let mut snow = Snow::with_density(width, height, scale, seed, AMOUNTS[amount].1);
+        snow.set_wind(WINDS[wind].1);
+        // Follow the program if it was moved since autostart was switched on.
+        if autostart_enabled() {
+            set_autostart(true);
+        }
         APP.set(Some(App {
             hwnd,
             dc,
@@ -137,10 +179,13 @@ pub fn run() -> Result<()> {
             y,
             width,
             height,
-            snow: Snow::new(width, height, scale, seed),
+            snow,
             last: Instant::now(),
             frame: 0,
             windows: Vec::with_capacity(MAX_WINDOWS),
+            amount,
+            wind,
+            paused: false,
         }));
 
         // A layered window stays invisible until its first update.
@@ -366,11 +411,109 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_ADD, &data);
 }
 
+/// A menu choice saved in the registry, or `fallback` if none or not valid.
+unsafe fn saved_choice(value: PCWSTR, choices: usize, fallback: usize) -> usize {
+    let mut number = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let found = RegGetValueW(
+        HKEY_CURRENT_USER,
+        SETTINGS_KEY,
+        value,
+        RRF_RT_REG_DWORD,
+        None,
+        Some((&raw mut number).cast()),
+        Some(&mut size),
+    );
+    if found.is_ok() && (number as usize) < choices {
+        number as usize
+    } else {
+        fallback
+    }
+}
+
+unsafe fn save_choice(value: PCWSTR, choice: usize) {
+    let number = choice as u32;
+    let _ = RegSetKeyValueW(
+        HKEY_CURRENT_USER,
+        SETTINGS_KEY,
+        value,
+        REG_DWORD.0,
+        Some((&raw const number).cast()),
+        size_of::<u32>() as u32,
+    );
+}
+
+unsafe fn autostart_enabled() -> bool {
+    RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, None, None, None).is_ok()
+}
+
+/// Adds this program to, or removes it from, the programs Windows starts
+/// when the user signs in.
+unsafe fn set_autostart(enabled: bool) {
+    if !enabled {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
+        return;
+    }
+    let Ok(program) = std::env::current_exe() else { return };
+    // Quoted, so a path with spaces stays one argument, and NUL-terminated.
+    let command: Vec<u16> = std::iter::once(u16::from(b'"'))
+        .chain(program.as_os_str().encode_wide())
+        .chain([u16::from(b'"'), 0])
+        .collect();
+    let _ = RegSetKeyValueW(
+        HKEY_CURRENT_USER,
+        RUN_KEY,
+        RUN_VALUE,
+        REG_SZ.0,
+        Some(command.as_ptr().cast()),
+        (command.len() * size_of::<u16>()) as u32,
+    );
+}
+
+/// Hides the snow and stops the clock, or brings both back.
+unsafe fn set_paused(hwnd: HWND, paused: bool) {
+    APP.with_borrow_mut(|app| {
+        if let Some(app) = app.as_mut() {
+            app.paused = paused;
+            app.last = Instant::now();
+        }
+    });
+    if paused {
+        let _ = KillTimer(Some(hwnd), TIMER_ID);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetTimer(Some(hwnd), TIMER_ID, FRAME_MS, None);
+    }
+}
+
 /// Must not run while `APP` is borrowed: the menu pumps messages, so timer
 /// ticks arrive while it is open.
 unsafe fn show_tray_menu(hwnd: HWND) {
+    let Some((amount, wind, paused)) =
+        APP.with_borrow(|app| app.as_ref().map(|app| (app.amount, app.wind, app.paused)))
+    else {
+        return;
+    };
+    let autostart = autostart_enabled();
+    let checked = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+
     let Ok(menu) = CreatePopupMenu() else { return };
+    for (index, (label, _)) in AMOUNTS.iter().enumerate() {
+        let _ = AppendMenuW(menu, checked(index == amount), CMD_AMOUNT + index, *label);
+    }
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    for (index, (label, _)) in WINDS.iter().enumerate() {
+        let _ = AppendMenuW(menu, checked(index == wind), CMD_WIND + index, *label);
+    }
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let pause_label = if paused { w!("Resume") } else { w!("Pause") };
+    let _ = AppendMenuW(menu, MF_STRING, CMD_PAUSE, pause_label);
+    let _ = AppendMenuW(menu, MF_STRING, CMD_SHAKE, w!("Shake snow off"));
+    let _ = AppendMenuW(menu, checked(autostart), CMD_AUTOSTART, w!("Start with Windows"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quit snow"));
+
     let mut cursor = POINT::default();
     let _ = GetCursorPos(&mut cursor);
     // Without this the menu does not close when the user clicks elsewhere.
@@ -385,8 +528,40 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         None,
     );
     let _ = DestroyMenu(menu);
-    if command.0 as usize == CMD_QUIT {
-        let _ = DestroyWindow(hwnd);
+
+    let command = command.0 as usize;
+    match command {
+        CMD_QUIT => {
+            let _ = DestroyWindow(hwnd);
+        }
+        CMD_PAUSE => set_paused(hwnd, !paused),
+        CMD_AUTOSTART => set_autostart(!autostart),
+        CMD_SHAKE => APP.with_borrow_mut(|app| {
+            if let Some(app) = app.as_mut() {
+                app.snow.shake();
+            }
+        }),
+        _ if (CMD_AMOUNT..CMD_AMOUNT + AMOUNTS.len()).contains(&command) => {
+            let choice = command - CMD_AMOUNT;
+            save_choice(AMOUNT_VALUE, choice);
+            APP.with_borrow_mut(|app| {
+                if let Some(app) = app.as_mut() {
+                    app.amount = choice;
+                    app.snow.set_density(AMOUNTS[choice].1);
+                }
+            });
+        }
+        _ if (CMD_WIND..CMD_WIND + WINDS.len()).contains(&command) => {
+            let choice = command - CMD_WIND;
+            save_choice(WIND_VALUE, choice);
+            APP.with_borrow_mut(|app| {
+                if let Some(app) = app.as_mut() {
+                    app.wind = choice;
+                    app.snow.set_wind(WINDS[choice].1);
+                }
+            });
+        }
+        _ => {}
     }
 }
 

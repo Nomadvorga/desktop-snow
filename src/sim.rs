@@ -99,11 +99,19 @@ pub struct Snow {
     /// Mouse position now and at the previous step.
     cursor: Option<(f32, f32)>,
     cursor_before: Option<(f32, f32)>,
+    /// How many flakes there should be; the list catches up over time.
+    wanted: usize,
+    /// Wind strength now, drifting towards `wind_wanted`. 1 is a breeze.
+    wind: f32,
+    wind_wanted: f32,
 }
 
 /// Screen area, in 96-dpi pixels, that holds one flake.
 const AREA_PER_FLAKE: f32 = 7000.0;
+const MAX_DENSITY: f32 = 10.0;
 const MAX_STEP: f32 = 0.1;
+/// How fast the wind follows a new setting, per second.
+const WIND_CHANGE: f32 = 0.8;
 /// Share of flakes crossing a window top that settle; the rest fall on in
 /// front of the window so it never gets a snow-free shadow.
 const LAND_CHANCE: f32 = 0.5;
@@ -296,15 +304,26 @@ fn cut(spans: &mut Vec<(i32, i32)>, from: i32, to: i32) {
     }
 }
 
+fn flake_count(width: i32, height: i32, scale: f32, density: f32) -> usize {
+    let area = width.max(0) as f32 * height.max(0) as f32;
+    (area * density.clamp(0.0, MAX_DENSITY) / (AREA_PER_FLAKE * scale * scale)) as usize
+}
+
 fn snow_area(flake: &Flake) -> f32 {
     PI * flake.radius * flake.radius * PACK
 }
 
 impl Snow {
-    pub fn new(width: i32, height: i32, scale: f32, seed: u32) -> Self {
+    #[cfg(test)]
+    fn new(width: i32, height: i32, scale: f32, seed: u32) -> Self {
+        Snow::with_density(width, height, scale, seed, 1.0)
+    }
+
+    /// Snow already falling all over a `width` x `height` buffer. `scale` is
+    /// the display scale (1 at 96 dpi); `density` 1 is the normal amount.
+    pub fn with_density(width: i32, height: i32, scale: f32, seed: u32, density: f32) -> Self {
         let scale = scale.max(0.5);
-        let area = width.max(0) as f32 * height.max(0) as f32;
-        let count = (area / (AREA_PER_FLAKE * scale * scale)) as usize;
+        let count = flake_count(width, height, scale, density);
         let mut snow = Snow {
             width,
             height,
@@ -317,6 +336,9 @@ impl Snow {
             drawn: Vec::with_capacity(MAX_PILES * 2),
             cursor: None,
             cursor_before: None,
+            wanted: count,
+            wind: 1.0,
+            wind_wanted: 1.0,
         };
         for _ in 0..count {
             let mut flake = snow.spawn();
@@ -342,6 +364,31 @@ impl Snow {
             alpha: 0.4 + 0.55 * depth,
             push_x: 0.0,
             push_y: 0.0,
+        }
+    }
+
+    /// Changes how much snow falls; 1 is the normal amount. New flakes come
+    /// in from the top and surplus ones are not replaced when they land or
+    /// leave, so the change takes a little while, as in real weather.
+    pub fn set_density(&mut self, density: f32) {
+        self.wanted = flake_count(self.width, self.height, self.scale, density);
+        let height = self.height as f32;
+        while self.flakes.len() < self.wanted {
+            let mut flake = self.spawn();
+            flake.y -= self.rng.range(0.0, height);
+            self.flakes.push(flake);
+        }
+    }
+
+    /// Changes the wind: 0 is still air, 1 a breeze, 8 a gale.
+    pub fn set_wind(&mut self, strength: f32) {
+        self.wind_wanted = strength.clamp(0.0, 10.0);
+    }
+
+    /// Drops all lying snow at once.
+    pub fn shake(&mut self) {
+        for pile in &mut self.piles {
+            pile.shed(&mut self.loose, &mut self.rng, self.scale);
         }
     }
 
@@ -450,7 +497,9 @@ impl Snow {
         self.time += dt;
         let time = self.time;
         let scale = self.scale;
-        let wind = (18.0 * (time * 0.13).sin() + 9.0 * (time * 0.31 + 1.0).sin()) * scale;
+        self.wind += (self.wind_wanted - self.wind) * (WIND_CHANGE * dt).min(1.0);
+        let gusts = 18.0 * (time * 0.13).sin() + 9.0 * (time * 0.31 + 1.0).sin();
+        let wind = gusts * self.wind * scale;
         let width = self.width as f32;
         let height = self.height as f32;
 
@@ -469,7 +518,8 @@ impl Snow {
         let reach = CURSOR_REACH * scale;
         let fade = (-PUSH_DECAY * dt).exp();
 
-        for index in 0..self.flakes.len() {
+        let mut index = 0;
+        while index < self.flakes.len() {
             let mut flake = self.flakes[index];
             let before = flake.y;
             if let Some((cursor_x, cursor_y)) = cursor {
@@ -508,7 +558,13 @@ impl Snow {
                     }
                 }
             }
+            if gone && self.flakes.len() > self.wanted {
+                // The flake swapped into this slot still needs its step.
+                self.flakes.swap_remove(index);
+                continue;
+            }
             self.flakes[index] = if gone { self.spawn() } else { flake };
+            index += 1;
         }
 
         let mut index = 0;
@@ -957,6 +1013,109 @@ mod tests {
             assert_eq!(pile_area(&snow), before, "mouse at y {y}");
             assert!(snow.loose.is_empty());
         }
+    }
+
+    #[test]
+    fn more_snow_arrives_from_the_top_and_less_snow_thins_out() {
+        let mut snow = Snow::new(640, 360, 1.0, 21);
+        let mut pixels = vec![0u32; 640 * 360];
+        snow.frame(&mut pixels, DT);
+        let normal = snow.flakes.len();
+
+        snow.set_density(4.0);
+        let heavy = snow.flakes.len();
+        assert_eq!(heavy, flake_count(640, 360, 1.0, 4.0));
+        assert!(heavy > normal * 3);
+        // The newcomers start above the screen instead of popping up on it.
+        assert!(snow.flakes[normal..].iter().all(|flake| flake.y < 0.0));
+        for _ in 0..600 {
+            snow.frame(&mut pixels, DT);
+        }
+        let on_screen = snow.flakes.iter().filter(|flake| flake.y > 0.0).count();
+        assert!(on_screen > normal * 3, "{on_screen} of {heavy} flakes on screen");
+
+        snow.set_density(0.5);
+        assert_eq!(snow.flakes.len(), heavy, "flakes vanished at once");
+        for _ in 0..1500 {
+            snow.frame(&mut pixels, DT);
+        }
+        assert_eq!(snow.flakes.len(), normal / 2);
+        snow.erase(&mut pixels);
+        assert!(pixels.iter().all(|&pixel| pixel == 0));
+    }
+
+    #[test]
+    fn starts_with_the_asked_density() {
+        let light = Snow::with_density(1920, 1080, 1.0, 1, 0.4);
+        assert_eq!(light.flakes.len(), 118);
+        assert!(light.flakes.iter().filter(|flake| flake.y > 0.0).count() > 100);
+        assert_eq!(Snow::with_density(1920, 1080, 1.0, 1, -3.0).flakes.len(), 0);
+        assert_eq!(Snow::with_density(1920, 1080, 1.0, 1, 1e9).flakes.len(), 2962);
+    }
+
+    /// Average sideways speed of the flakes over `frames` frames.
+    fn drift(snow: &mut Snow, pixels: &mut [u32], frames: usize) -> f32 {
+        let mut total = 0.0;
+        for _ in 0..frames {
+            let before: Vec<(f32, f32)> = snow.flakes.iter().map(|flake| (flake.x, flake.y)).collect();
+            snow.frame(pixels, DT);
+            for (flake, (x, y)) in snow.flakes.iter().zip(before) {
+                // Skip flakes that wrapped around or started over.
+                if (flake.x - x).abs() < 100.0 && flake.y > y {
+                    total += (flake.x - x).abs() / DT;
+                }
+            }
+        }
+        total / (frames * snow.flakes.len()) as f32
+    }
+
+    #[test]
+    fn wind_setting_changes_how_far_flakes_drift() {
+        let mut pixels = vec![0u32; 640 * 360];
+        let mut speeds = Vec::new();
+        for strength in [0.0, 1.0, 8.0] {
+            let mut snow = Snow::new(640, 360, 1.0, 33);
+            snow.set_wind(strength);
+            snow.erase(&mut pixels);
+            // Let the wind reach its new strength first.
+            for _ in 0..300 {
+                snow.frame(&mut pixels, DT);
+            }
+            speeds.push(drift(&mut snow, &mut pixels, 600));
+            snow.erase(&mut pixels);
+        }
+        assert!(speeds[0] < speeds[1] && speeds[1] * 3.0 < speeds[2], "{speeds:?}");
+    }
+
+    #[test]
+    fn wind_changes_gradually() {
+        let mut snow = Snow::new(640, 360, 1.0, 33);
+        let mut pixels = vec![0u32; 640 * 360];
+        snow.set_wind(5.0);
+        snow.frame(&mut pixels, DT);
+        assert!(snow.wind < 1.2, "wind jumped to {}", snow.wind);
+        for _ in 0..300 {
+            snow.frame(&mut pixels, DT);
+        }
+        assert!((snow.wind - 5.0).abs() < 0.05, "wind is {}", snow.wind);
+    }
+
+    #[test]
+    fn shake_drops_all_lying_snow() {
+        let boxes = [window(1, 100, 100, 500, 150), window(2, 0, 300, 640, 360)];
+        let (mut snow, mut pixels) = settle(&boxes, 4000);
+        assert!(pile_area(&snow) > 1000.0);
+        snow.shake();
+        assert_eq!(pile_area(&snow), 0.0);
+        assert_eq!(snow.piles.len(), 2);
+        assert!(snow.loose.len() > 100);
+        for _ in 0..300 {
+            snow.frame(&mut pixels, DT);
+        }
+        assert!(snow.loose.is_empty());
+        // What fell from the upper window landed on the lower one.
+        let lower = snow.piles.iter().find(|pile| pile.id == 2).unwrap();
+        assert!(lower.heights[100..500].iter().sum::<f32>() > 500.0);
     }
 
     #[test]

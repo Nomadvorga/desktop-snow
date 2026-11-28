@@ -6,7 +6,10 @@ swerve around the mouse and follow it when it moves, and sweeping the mouse
 through a pile brushes the snow off. Clicks pass through it, and it uses one small dependency (the `windows` crate).
 
 - Run: download `snow.exe` from the latest [build](../../actions) (artifact
-  `snow`) and start it. Quit from the tray icon.
+  `snow`) and start it.
+- The tray icon's menu sets how much snow falls (light to blizzard) and the
+  wind, pauses the snow, shakes it off the windows, starts it with Windows,
+  and quits. The amount and wind are remembered.
 - Build: `cargo build --release` on Windows.
 - Test: `cargo test`.
 - Snow missing on some window, or lying in mid-air? Run `snow.exe --windows`;
