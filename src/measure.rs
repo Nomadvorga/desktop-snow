@@ -1,6 +1,6 @@
-//! The load test in the tray menu: tries each way of drawing for a few
-//! seconds and notes what it costs, so that what makes the snow expensive on
-//! a given PC is measured there instead of guessed.
+//! The load test, `snow.exe --load-test`: draws at each frame rate for a few
+//! seconds and notes what it costs, so that the price of the snow on a
+//! given PC is measured there instead of guessed.
 
 use std::ffi::{c_char, c_void, CStr};
 use std::fmt::Write;
@@ -10,35 +10,25 @@ use std::time::{Duration, Instant};
 use windows::core::{s, w, PCSTR};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
-use crate::gpu::Show;
-
-/// One way of drawing to try.
+/// One frame rate to try.
 pub struct Trial {
     pub name: &'static str,
     pub hidden: bool,
     /// Frames a second; 0 is one for every refresh of the screen.
     pub rate: f32,
-    pub show: Show,
-    /// Draw one flake in this many.
-    pub one_in: usize,
 }
 
-const fn trial(name: &'static str, show: Show, one_in: usize) -> Trial {
-    Trial { name, hidden: false, rate: 60.0, show, one_in }
+const fn trial(name: &'static str, rate: f32) -> Trial {
+    Trial { name, hidden: false, rate }
 }
 
-/// All at 60 frames a second: what showing a frame whole costs against
-/// showing only the areas around the flakes, for all flakes and for fewer.
-pub const TRIALS: [Trial; 9] = [
-    Trial { name: "snow hidden", hidden: true, rate: 60.0, show: Show::Whole, one_in: 1 },
-    trial("whole, all flakes", Show::Whole, 1),
-    trial("parts, all flakes", Show::AllParts, 1),
-    trial("whole, 1 flake in 3", Show::Whole, 3),
-    trial("parts, 1 flake in 3", Show::AllParts, 3),
-    trial("whole, 1 flake in 10", Show::Whole, 10),
-    trial("parts, 1 flake in 10", Show::AllParts, 10),
-    trial("parts, 1 flake in 40", Show::AllParts, 40),
-    Trial { name: "snow hidden again", hidden: true, rate: 60.0, show: Show::Whole, one_in: 1 },
+pub const TRIALS: [Trial; 6] = [
+    Trial { name: "snow hidden", hidden: true, rate: 60.0 },
+    trial("30 frames a second", 30.0),
+    trial("60 frames a second", 60.0),
+    trial("120 frames a second", 120.0),
+    trial("as fast as the screen", 0.0),
+    Trial { name: "snow hidden again", hidden: true, rate: 60.0 },
 ];
 
 /// Time for the graphics card to settle into a trial, then time measured.
@@ -142,8 +132,8 @@ impl Measure {
         }
         let _ = write!(
             report,
-            "\r\n{:<24}{:>9}{:>7}{:>13}{:>8}{:>11}{:>8}\r\n",
-            "trial", "frames/s", "areas", "processor %", "GPU %", "clock MHz", "watts"
+            "\r\n{:<24}{:>9}{:>13}{:>8}{:>11}{:>8}\r\n",
+            "trial", "frames/s", "processor %", "GPU %", "clock MHz", "watts"
         );
         Measure {
             trial: 0,
@@ -158,15 +148,10 @@ impl Measure {
         }
     }
 
-    pub fn trial(&self) -> usize {
-        self.trial
-    }
-
     /// Call about ten times a second. `used` is the processor time the
     /// program has used so far, in units of 100 nanoseconds on one core;
-    /// `frames` is how many frames a second are being drawn right now and
-    /// `areas` how many changed areas the latest one had.
-    pub unsafe fn tick(&mut self, used: u64, cores: f32, frames: f32, areas: usize) -> Step {
+    /// `frames` is how many frames a second are being drawn right now.
+    pub unsafe fn tick(&mut self, used: u64, cores: f32, frames: f32) -> Step {
         let now = Instant::now();
         let passed = now.duration_since(self.began);
         if passed < SETTLE {
@@ -186,8 +171,8 @@ impl Measure {
         let trial = &TRIALS[self.trial];
         let seconds = now.duration_since(since).as_secs_f32().max(0.001);
         let share = (used - used_then) as f32 / (seconds * 1e7 * cores) * 100.0;
-        let (frames, areas) = if trial.hidden { (0.0, 0) } else { (frames, areas) };
-        let _ = write!(self.report, "{:<24}{frames:>9.0}{areas:>7}{share:>13.2}", trial.name);
+        let frames = if trial.hidden { 0.0 } else { frames };
+        let _ = write!(self.report, "{:<24}{frames:>9.0}{share:>13.2}", trial.name);
         if self.samples > 0 {
             let samples = self.samples as f32;
             let _ = write!(

@@ -1,7 +1,7 @@
 //! Snow that knows nothing about Windows: flake motion, snow piling up on
 //! window tops, and a description of each frame for a renderer to draw: a
-//! sheet of flake sprites, where each flake is, a strip of pixels per pile,
-//! and which parts of the screen changed. Pixels are premultiplied BGRA.
+//! sheet of flake sprites, where each flake is, and a strip of pixels per
+//! pile. Pixels are premultiplied BGRA.
 
 use std::f32::consts::{PI, TAU};
 
@@ -71,37 +71,13 @@ pub struct WindowBox {
     pub ledge: bool,
 }
 
-/// A pixel area. `right` and `bottom` are exclusive. Laid out like the
-/// Win32 `RECT`, so a renderer can hand a slice of these straight to Windows.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// A pixel area. `right` and `bottom` are exclusive.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
-}
-
-impl Rect {
-    fn is_empty(&self) -> bool {
-        self.right <= self.left || self.bottom <= self.top
-    }
-
-    fn touches(&self, other: &Rect) -> bool {
-        self.left <= other.right
-            && other.left <= self.right
-            && self.top <= other.bottom
-            && other.top <= self.bottom
-    }
-
-    fn around(&self, other: &Rect) -> Rect {
-        Rect {
-            left: self.left.min(other.left),
-            top: self.top.min(other.top),
-            right: self.right.max(other.right),
-            bottom: self.bottom.max(other.bottom),
-        }
-    }
 }
 
 /// One flake to draw: `sprite` from the sheet, centred on `x`, `y` and
@@ -202,23 +178,6 @@ fn white(alpha: f32) -> u32 {
     (alpha * 255.0) as u32 * 0x0101_0101
 }
 
-/// What one frame looks like, filled in by `Snow::picture`. Keep the same
-/// one from frame to frame: it remembers where the flakes were.
-#[derive(Default)]
-pub struct Picture {
-    pub dots: Vec<Dot>,
-    /// The only areas that differ from the frame before, unless
-    /// `all_changed` says the whole screen may.
-    pub changed: Vec<Rect>,
-    pub all_changed: bool,
-    /// Draw only one flake in this many; 0 and 1 draw them all. For finding
-    /// out what a lighter snowfall would cost without waiting for one.
-    pub one_in: usize,
-    one_in_before: usize,
-    boxes: Vec<Rect>,
-    boxes_before: Vec<Rect>,
-}
-
 /// One pile's strip of pixels and where it goes on screen. The strip is
 /// `width` wide, `Snow::strip_rows` high and ends on the window's top edge;
 /// only the `spans` of it (start and end x on screen) are in view.
@@ -256,12 +215,6 @@ pub struct Snow {
     /// Snow knocked off a pile, falling under gravity until it lands or leaves.
     loose: Vec<Flake>,
     piles: Vec<Pile>,
-    /// Screen areas of the strip parts painted since the last picture.
-    painted: Vec<Rect>,
-    /// A pile came, went, moved or was covered differently since the last
-    /// picture, or there has been no picture yet.
-    rearranged: bool,
-    spans_before: Vec<(i32, i32)>,
     /// Mouse position now and at the previous step, and its speed, smoothed
     /// so that it does not jump when the mouse moves a pixel in a short frame.
     cursor: Option<(f32, f32)>,
@@ -519,9 +472,6 @@ impl Snow {
             flakes: Vec::with_capacity(count),
             loose: Vec::with_capacity(MAX_LOOSE),
             piles: Vec::with_capacity(MAX_PILES),
-            painted: Vec::with_capacity(MAX_PILES),
-            rearranged: true,
-            spans_before: Vec::with_capacity(8),
             cursor: None,
             cursor_before: None,
             cursor_speed: (0.0, 0.0),
@@ -621,7 +571,6 @@ impl Snow {
                         seen: false,
                         stale: (0, columns),
                     });
-                    self.rearranged = true;
                     self.piles.len() - 1
                 }
                 None => continue,
@@ -637,11 +586,8 @@ impl Snow {
                 pile.top = window.top;
                 pile.heights.resize((window.right - window.left) as usize, 0.0);
                 pile.stale = (0, pile.heights.len());
-                self.rearranged = true;
             }
             pile.seen = true;
-            self.spans_before.clear();
-            self.spans_before.extend_from_slice(&pile.spans);
             pile.spans.clear();
             pile.spans.push((window.left.max(0), window.right.min(self.width)));
             for front in &windows[..order] {
@@ -649,7 +595,6 @@ impl Snow {
                     cut(&mut pile.spans, front.left, front.right);
                 }
             }
-            self.rearranged |= pile.spans != self.spans_before;
         }
 
         let mut index = 0;
@@ -659,7 +604,6 @@ impl Snow {
             } else {
                 self.piles[index].shed(&mut self.loose, &mut self.rng, self.scale);
                 self.piles.swap_remove(index);
-                self.rearranged = true;
             }
         }
     }
@@ -846,9 +790,6 @@ impl Snow {
                     white(PILE_ALPHA * (depth - whole as f32));
             }
         }
-        let left = pile.left + first as i32;
-        let top = pile.top - rows;
-        self.painted.push(Rect { left, top, right: left + columns as i32, bottom: pile.top });
         Some((first as i32, columns as i32))
     }
 
@@ -858,69 +799,24 @@ impl Snow {
         for pile in &mut self.piles {
             pile.touch(0, pile.heights.len());
         }
-        self.rearranged = true;
     }
 
-    /// Describes the frame to draw now. Call it once per drawn frame, after
-    /// painting the strips.
-    pub fn picture(&mut self, picture: &mut Picture) {
-        std::mem::swap(&mut picture.boxes, &mut picture.boxes_before);
-        picture.boxes.clear();
-        picture.dots.clear();
-        picture.changed.clear();
-        let one_in = picture.one_in.max(1);
-        picture.all_changed = self.rearranged || one_in != picture.one_in_before;
-        picture.one_in_before = one_in;
-        self.rearranged = false;
-
-        let screen = Rect { left: 0, top: 0, right: self.width, bottom: self.height };
-        let clip = |area: Rect| Rect {
-            left: area.left.clamp(0, screen.right),
-            top: area.top.clamp(0, screen.bottom),
-            right: area.right.clamp(0, screen.right),
-            bottom: area.bottom.clamp(0, screen.bottom),
-        };
-        let mut place = 0;
+    /// Lists the flakes on screen, for drawing over the strips.
+    pub fn dots(&self, dots: &mut Vec<Dot>) {
+        dots.clear();
+        let (width, height) = (self.width as f32, self.height as f32);
         for (row, flakes) in [&self.flakes, &self.loose].into_iter().enumerate() {
             for flake in flakes {
-                place += 1;
-                if (place - 1) % one_in != 0 {
-                    continue;
-                }
                 let size = size_of_radius(flake.radius, self.scale);
                 let half = half_of_size(size, self.scale) as f32;
-                let area = clip(Rect {
-                    left: (flake.x - half).floor() as i32,
-                    top: (flake.y - half).floor() as i32,
-                    right: (flake.x + half).ceil() as i32,
-                    bottom: (flake.y + half).ceil() as i32,
-                });
-                picture.boxes.push(area);
-                if !area.is_empty() {
+                let on_screen = flake.x + half > 0.0
+                    && flake.y + half > 0.0
+                    && flake.x - half < width
+                    && flake.y - half < height;
+                if on_screen {
                     let sprite = (row * SIZES + size) as u16;
-                    picture.dots.push(Dot { x: flake.x, y: flake.y, half, sprite });
+                    dots.push(Dot { x: flake.x, y: flake.y, half, sprite });
                 }
-            }
-        }
-
-        // A flake usually keeps its place in the list, so where it was and
-        // where it is now mostly make one small area.
-        let count = picture.boxes.len().max(picture.boxes_before.len());
-        for index in 0..count {
-            let now = picture.boxes.get(index).copied().unwrap_or_default();
-            let before = picture.boxes_before.get(index).copied().unwrap_or_default();
-            match (now.is_empty(), before.is_empty()) {
-                (true, true) => {}
-                (false, true) => picture.changed.push(now),
-                (true, false) => picture.changed.push(before),
-                (false, false) if now.touches(&before) => picture.changed.push(now.around(&before)),
-                (false, false) => picture.changed.extend([now, before]),
-            }
-        }
-        for area in self.painted.drain(..) {
-            let area = clip(area);
-            if !area.is_empty() {
-                picture.changed.push(area);
             }
         }
     }
@@ -947,7 +843,7 @@ mod tests {
         width: i32,
         height: i32,
         sheet: Sprites,
-        picture: Picture,
+        dots: Vec<Dot>,
         /// Pile id, width and pixels of each strip.
         strips: Vec<(usize, i32, Vec<u32>)>,
         paint: Vec<u32>,
@@ -960,7 +856,7 @@ mod tests {
                 width,
                 height,
                 sheet: Sprites::new(scale),
-                picture: Picture::default(),
+                dots: Vec::new(),
                 strips: Vec::new(),
                 paint: Vec::new(),
                 pixels: vec![0; (width * height) as usize],
@@ -1029,7 +925,7 @@ mod tests {
                 kept.push(entry);
             }
             self.strips = kept;
-            snow.picture(&mut self.picture);
+            snow.dots(&mut self.dots);
 
             self.pixels.fill(0);
             for index in 0..snow.strip_count() {
@@ -1045,7 +941,7 @@ mod tests {
                     }
                 }
             }
-            for dot in self.picture.dots.clone() {
+            for dot in self.dots.clone() {
                 let source = self.sheet.source(dot.sprite);
                 assert_eq!((source.right - source.left) as f32, dot.half * 2.0);
                 assert_eq!((source.bottom - source.top) as f32, dot.half * 2.0);
@@ -1093,7 +989,7 @@ mod tests {
         let mut snow = run(640, 360, 1.0, 50);
         let mut screen = Screen::new(640, 360, 1.0);
         screen.draw(&mut snow);
-        assert!(screen.picture.dots.len() > 15);
+        assert!(screen.dots.len() > 15);
         let lit: Vec<u32> = screen.pixels.iter().copied().filter(|&pixel| pixel != 0).collect();
         assert!(lit.len() > 50, "only {} lit pixels", lit.len());
         for pixel in lit {
@@ -1145,99 +1041,6 @@ mod tests {
             let meant = FAINTEST + (CLEAREST - FAINTEST) * flake.depth;
             assert!((alpha - meant).abs() < 0.03, "{alpha} drawn, {meant} meant");
         }
-    }
-
-    /// Checks that the frame `screen` draws next differs from its last one
-    /// only where the picture says it does.
-    fn draw_and_check_changes(screen: &mut Screen, snow: &mut Snow) -> bool {
-        let before = screen.pixels.clone();
-        screen.draw(snow);
-        if screen.picture.all_changed {
-            return true;
-        }
-        let mut may_change = vec![false; before.len()];
-        for area in &screen.picture.changed {
-            assert!(!area.is_empty(), "{area:?}");
-            assert!(area.left >= 0 && area.top >= 0, "{area:?}");
-            assert!(area.right <= screen.width && area.bottom <= screen.height, "{area:?}");
-            for y in area.top..area.bottom {
-                let row = (y * screen.width) as usize;
-                may_change[row + area.left as usize..row + area.right as usize].fill(true);
-            }
-        }
-        for (index, (old, new)) in before.iter().zip(&screen.pixels).enumerate() {
-            let (x, y) = (index as i32 % screen.width, index as i32 / screen.width);
-            assert!(old == new || may_change[index], "pixel {x},{y} changed unannounced");
-        }
-        false
-    }
-
-    #[test]
-    fn changed_areas_cover_every_difference_between_frames() {
-        for (scale, dt) in [(1.0, DT), (1.5, 1.0 / 300.0)] {
-            let mut snow = Snow::with_density(640, 360, scale, 99, 3.0);
-            let mut screen = Screen::new(640, 360, scale);
-            // The second round draws every third flake only.
-            screen.picture.one_in = if scale == 1.0 { 1 } else { 3 };
-            let mut whole_frames = 0;
-            let mut small = 0;
-            for frame in 0..1500 {
-                let shift = frame / 500 * 30;
-                if frame % 100 == 0 {
-                    snow.set_windows(&[
-                        window(3, 300, 150, 420, 330),
-                        window(1, 100 + shift, 200, 500 + shift, 300),
-                        window(2, 0, 320, 640, 360),
-                    ]);
-                }
-                if frame == 800 {
-                    snow.shake();
-                }
-                if frame == 1200 {
-                    snow.set_density(0.5);
-                }
-                // A mouse that sweeps along the lower pile now and then.
-                let sweep = (frame % 400) as f32;
-                snow.set_cursor(sweep * 4.0 - 200.0, 316.0);
-                snow.step(dt);
-                if draw_and_check_changes(&mut screen, &mut snow) {
-                    whole_frames += 1;
-                } else {
-                    let area: i32 = screen
-                        .picture
-                        .changed
-                        .iter()
-                        .map(|area| (area.right - area.left) * (area.bottom - area.top))
-                        .sum();
-                    small += usize::from(area < 640 * 360 / 3);
-                }
-            }
-            // The first frame and the two window moves.
-            assert_eq!(whole_frames, 3);
-            assert!(small > 1400, "only {small} frames changed a small part of the screen");
-        }
-    }
-
-    #[test]
-    fn drawing_one_flake_in_a_few_starts_with_a_whole_frame() {
-        let mut snow = Snow::with_density(640, 360, 1.0, 99, 3.0);
-        let mut screen = Screen::new(640, 360, 1.0);
-        screen.draw(&mut snow);
-        let all = screen.picture.dots.len();
-        snow.step(DT);
-        screen.draw(&mut snow);
-        assert!(!screen.picture.all_changed);
-
-        screen.picture.one_in = 4;
-        snow.step(DT);
-        screen.draw(&mut snow);
-        assert!(screen.picture.all_changed);
-        let some = screen.picture.dots.len();
-        assert!(some * 3 < all && some * 5 > all, "{some} of {all} flakes drawn");
-        snow.step(DT);
-        screen.draw(&mut snow);
-        assert!(!screen.picture.all_changed);
-        assert!(screen.picture.changed.len() <= some * 2);
     }
 
     #[test]
@@ -1322,7 +1125,7 @@ mod tests {
                     snow.set_windows(&[window(1, -40 + shift, height / 2, width + 40, height)]);
                 }
                 snow.step(0.05);
-                draw_and_check_changes(&mut screen, &mut snow);
+                screen.draw(&mut snow);
             }
         }
     }

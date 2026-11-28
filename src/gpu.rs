@@ -1,12 +1,11 @@
 //! Draws the snow with the graphics card: a Direct2D picture in a swap chain
 //! that DirectComposition lays over the desktop. Nothing is copied from main
-//! memory each frame except the flakes' positions, and Windows is told which
-//! small areas changed so it only blends those again.
+//! memory each frame except the flakes' positions.
 
 use std::ffi::c_void;
 
 use windows::core::{Interface, Result};
-use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U,
 };
@@ -31,28 +30,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED,
-    DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 
-use crate::sim::{Picture, Rect, Snow, Sprites};
-
-/// How a frame is handed to Windows.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Show {
-    /// With the list of areas that changed, when that is worth it.
-    Parts,
-    /// With that list however long it is. For the load test.
-    AllParts,
-    /// As one whole picture.
-    Whole,
-}
-
-/// Most changed areas handed to Windows with one frame. Windows copies each
-/// one between the swap chain's two buffers, so past this many the copying
-/// costs more than blending the whole screen once.
-const MOST_CHANGED_AREAS: usize = 700;
+use crate::sim::{Dot, Snow, Sprites};
 
 /// One pile's strip on the graphics card.
 struct StripBitmap {
@@ -72,12 +55,9 @@ pub struct Gpu {
     sources: Vec<D2D_RECT_U>,
     strips: Vec<StripBitmap>,
     paint: Vec<u32>,
+    dots: Vec<Dot>,
     places: Vec<D2D_RECT_F>,
     cut_outs: Vec<D2D_RECT_U>,
-    /// Whether Windows takes a list of changed areas with a frame.
-    partial: bool,
-    /// Whether the last frame was shown that way.
-    pub in_parts: bool,
     // Kept alive for as long as the picture is on screen.
     _composition: IDCompositionDevice,
     _target: IDCompositionTarget,
@@ -192,10 +172,9 @@ impl Gpu {
             sources,
             strips: Vec::new(),
             paint: Vec::new(),
+            dots: Vec::new(),
             places: Vec::new(),
             cut_outs: Vec::new(),
-            partial: true,
-            in_parts: false,
             _composition: composition,
             _target: target,
             _visual: visual,
@@ -250,19 +229,16 @@ impl Gpu {
         Ok(())
     }
 
+    /// How many flakes the last frame showed.
+    pub fn flakes(&self) -> usize {
+        self.dots.len()
+    }
+
     /// Draws the snow as it is now and shows it. An error means the graphics
     /// card went away (driver update, sleep): drop this and make a new one.
-    pub unsafe fn draw(
-        &mut self,
-        snow: &mut Snow,
-        picture: &mut Picture,
-        show: Show,
-    ) -> Result<()> {
+    pub unsafe fn draw(&mut self, snow: &mut Snow) -> Result<()> {
         self.update_strips(snow)?;
-        snow.picture(picture);
-        if !picture.all_changed && picture.changed.is_empty() {
-            return Ok(());
-        }
+        snow.dots(&mut self.dots);
 
         self.context.BeginDraw();
         self.context.Clear(None);
@@ -298,7 +274,7 @@ impl Gpu {
 
         self.places.clear();
         self.cut_outs.clear();
-        for dot in &picture.dots {
+        for dot in &self.dots {
             self.places.push(D2D_RECT_F {
                 left: dot.x - dot.half,
                 top: dot.y - dot.half,
@@ -350,39 +326,10 @@ impl Gpu {
         }
         self.context.EndDraw(None, None)?;
 
-        // The whole frame is drawn every time, so both buffers are always
-        // complete; the list of changed areas only tells Windows how little
-        // of the desktop it has to blend again.
-        let areas: &[Rect] = match show {
-            _ if picture.all_changed => &[],
-            Show::Parts if picture.changed.len() <= MOST_CHANGED_AREAS => &picture.changed,
-            Show::AllParts => &picture.changed,
-            Show::Parts | Show::Whole => &[],
-        };
-        self.present(areas)
-    }
-
-    /// Shows the frame, telling Windows that only `areas` differ from the
-    /// frame before; no areas means the whole frame may.
-    unsafe fn present(&mut self, areas: &[Rect]) -> Result<()> {
-        if self.partial && !areas.is_empty() {
-            let changed = DXGI_PRESENT_PARAMETERS {
-                DirtyRectsCount: areas.len() as u32,
-                // `sim::Rect` is laid out like RECT.
-                pDirtyRects: areas.as_ptr() as *mut RECT,
-                ..Default::default()
-            };
-            let shown = self.swap_chain.Present1(1, DXGI_PRESENT(0), &changed);
-            if shown.is_ok() {
-                self.in_parts = true;
-                return Ok(());
-            }
-            if shown == DXGI_ERROR_DEVICE_REMOVED || shown == DXGI_ERROR_DEVICE_RESET {
-                return shown.ok();
-            }
-            self.partial = false;
-        }
-        self.in_parts = false;
-        self.swap_chain.Present1(1, DXGI_PRESENT(0), &DXGI_PRESENT_PARAMETERS::default()).ok()
+        // The whole frame at once. Handing Windows a list of the small areas
+        // that changed instead was measured and saves nothing: it blends
+        // the whole desktop again as soon as the areas are spread out, and
+        // a few hundred areas cost a processor core.
+        self.swap_chain.Present(1, DXGI_PRESENT(0)).ok()
     }
 }
