@@ -17,7 +17,8 @@ use windows::Win32::Foundation::{
     WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DwmFlush, DwmGetCompositionTimingInfo, DwmGetWindowAttribute, DWMWA_CLOAKED,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWM_TIMING_INFO,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -50,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::gpu::Gpu;
-use crate::sim::{Picture, Snow, Sprites, WindowBox};
+use crate::sim::{Snow, Sprites, WindowBox};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
@@ -61,6 +62,7 @@ const CMD_SHAKE: usize = 3;
 const CMD_AUTOSTART: usize = 4;
 const CMD_AMOUNT: usize = 10;
 const CMD_WIND: usize = 20;
+const CMD_RATE: usize = 30;
 
 /// Menu text and flake density, 1 being the normal amount.
 const AMOUNTS: [(PCWSTR, f32); 4] = [
@@ -72,12 +74,23 @@ const AMOUNTS: [(PCWSTR, f32); 4] = [
 /// Menu text and wind strength, 1 being a breeze.
 const WINDS: [(PCWSTR, f32); 3] =
     [(w!("No wind"), 0.0), (w!("Breeze"), 1.0), (w!("Gale"), 8.0)];
+/// Menu text and frames drawn each second; 0 draws one for every refresh of
+/// the screen. Every frame costs the same, so this sets how much of the
+/// processor and the graphics card the snow takes.
+const RATES: [(PCWSTR, f32); 4] = [
+    (w!("30 frames a second"), 30.0),
+    (w!("60 frames a second"), 60.0),
+    (w!("120 frames a second"), 120.0),
+    (w!("As fast as the screen"), 0.0),
+];
 const DEFAULT_AMOUNT: usize = 1;
 const DEFAULT_WIND: usize = 1;
+const DEFAULT_RATE: usize = 1;
 
 const SETTINGS_KEY: PCWSTR = w!("Software\\DesktopSnow");
 const AMOUNT_VALUE: PCWSTR = w!("Amount");
 const WIND_VALUE: PCWSTR = w!("Wind");
+const RATE_VALUE: PCWSTR = w!("FrameRate");
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("DesktopSnow");
 const RUNNING_NAME: PCWSTR = w!("Local\\DesktopSnowRunning");
@@ -92,15 +105,17 @@ const MIN_GAP_ABOVE: i32 = 8;
 const SHORTEST_FRAME: Duration = Duration::from_micros(1500);
 const PAUSED_NAP: Duration = Duration::from_millis(50);
 const RETRY_GRAPHICS_AFTER: Duration = Duration::from_secs(1);
+const ASK_REFRESH_RATE_EVERY: Duration = Duration::from_secs(1);
 
 /// What the main thread tells the drawing thread.
 struct Shared {
     /// Front-most first, in overlay pixels; `windows_new` after each scan.
     windows: Vec<WindowBox>,
     windows_new: bool,
-    /// Indexes into `AMOUNTS` and `WINDS`.
+    /// Indexes into `AMOUNTS`, `WINDS` and `RATES`.
     amount: usize,
     wind: usize,
+    rate: usize,
     shake: bool,
     paused: bool,
     quit: bool,
@@ -111,6 +126,7 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
     windows_new: false,
     amount: DEFAULT_AMOUNT,
     wind: DEFAULT_WIND,
+    rate: DEFAULT_RATE,
     shake: false,
     paused: false,
     quit: false,
@@ -172,6 +188,7 @@ pub fn run() -> Result<()> {
             let mut shared = shared();
             shared.amount = saved_choice(AMOUNT_VALUE, AMOUNTS.len(), DEFAULT_AMOUNT);
             shared.wind = saved_choice(WIND_VALUE, WINDS.len(), DEFAULT_WIND);
+            shared.rate = saved_choice(RATE_VALUE, RATES.len(), DEFAULT_RATE);
         }
         // Follow the program if it was moved since autostart was switched on.
         if autostart_enabled() {
@@ -216,6 +233,20 @@ unsafe fn screens() -> (i32, i32, i32, i32, f32) {
         GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
         GetDpiForSystem() as f32 / 96.0,
     )
+}
+
+/// How many times a second the screen is refreshed, as the window manager
+/// counts it.
+unsafe fn refresh_rate() -> f32 {
+    let mut timing =
+        DWM_TIMING_INFO { cbSize: size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
+    if DwmGetCompositionTimingInfo(HWND::default(), &mut timing).is_ok() {
+        let rate = timing.rateRefresh;
+        if rate.uiNumerator > 0 && rate.uiDenominator > 0 {
+            return rate.uiNumerator as f32 / rate.uiDenominator as f32;
+        }
+    }
+    60.0
 }
 
 /// The drawing thread: makes the overlay window and draws the snow into it
@@ -265,12 +296,13 @@ unsafe fn draw_snow() -> Result<()> {
     };
     let mut snow = Snow::with_density(width, height, scale, seed, AMOUNTS[amount].1);
     snow.set_wind(WINDS[wind].1);
-    let mut picture = Picture::default();
     let mut gpu = Some(Gpu::new(hwnd, width, height, &Sprites::new(scale))?);
     let mut retry_graphics = Instant::now();
     let mut windows: Vec<WindowBox> = Vec::with_capacity(MAX_WINDOWS);
     let mut hidden = true;
     let mut last = Instant::now();
+    let mut refresh = refresh_rate();
+    let mut refresh_asked = last;
 
     loop {
         let mut message = MSG::default();
@@ -278,7 +310,7 @@ unsafe fn draw_snow() -> Result<()> {
             DispatchMessageW(&message);
         }
 
-        let (paused, shake, windows_new) = {
+        let (paused, shake, windows_new, rate) = {
             let mut shared = shared();
             if shared.quit {
                 break;
@@ -295,7 +327,7 @@ unsafe fn draw_snow() -> Result<()> {
             if windows_new {
                 std::mem::swap(&mut windows, &mut shared.windows);
             }
-            (shared.paused, std::mem::take(&mut shared.shake), windows_new)
+            (shared.paused, std::mem::take(&mut shared.shake), windows_new, RATES[shared.rate].1)
         };
 
         if SCREENS_CHANGED.take() && screens() != (x, y, width, height, scale) {
@@ -303,7 +335,6 @@ unsafe fn draw_snow() -> Result<()> {
             let _ = SetWindowPos(hwnd, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
             snow = Snow::with_density(width, height, scale, seed, AMOUNTS[amount].1);
             snow.set_wind(WINDS[wind].1);
-            picture = Picture::default();
             // The window list is in the old screens' pixels; wait for the
             // next scan.
             windows.clear();
@@ -341,7 +372,7 @@ unsafe fn draw_snow() -> Result<()> {
             retry_graphics = started + RETRY_GRAPHICS_AFTER;
         }
         let drawn = match gpu.as_mut() {
-            Some(gpu) => gpu.draw(&mut snow, &mut picture).is_ok(),
+            Some(gpu) => gpu.draw(&mut snow).is_ok(),
             None => true,
         };
         if !drawn {
@@ -350,14 +381,27 @@ unsafe fn draw_snow() -> Result<()> {
             retry_graphics = started + RETRY_GRAPHICS_AFTER;
         }
 
-        // Wait for the screen's next refresh, so there is one frame for
-        // each and no more.
-        if gpu.is_none() || DwmFlush().is_err() {
+        if gpu.is_none() {
             thread::sleep(PAUSED_NAP);
+            continue;
         }
-        let took = started.elapsed();
-        if took < SHORTEST_FRAME {
-            thread::sleep(SHORTEST_FRAME - took);
+        // Wait for the screen: one frame for each refresh, or for every
+        // few of them when fewer frames are asked for.
+        if started.duration_since(refresh_asked) >= ASK_REFRESH_RATE_EVERY {
+            refresh = refresh_rate();
+            refresh_asked = started;
+        }
+        let refreshes = if rate > 0.0 { (refresh / rate).round().max(1.0) as u32 } else { 1 };
+        let mut since = started;
+        for _ in 0..refreshes {
+            if DwmFlush().is_err() {
+                thread::sleep(PAUSED_NAP);
+            }
+            let took = since.elapsed();
+            if took < SHORTEST_FRAME {
+                thread::sleep(SHORTEST_FRAME - took);
+            }
+            since = Instant::now();
         }
     }
     drop(gpu);
@@ -615,9 +659,9 @@ unsafe fn set_paused(hwnd: HWND, paused: bool) {
 /// Must not hold the lock on the shared state while the menu is open: the
 /// drawing thread takes it every frame.
 unsafe fn show_tray_menu(hwnd: HWND) {
-    let (amount, wind, paused) = {
+    let (amount, wind, rate, paused) = {
         let shared = shared();
-        (shared.amount, shared.wind, shared.paused)
+        (shared.amount, shared.wind, shared.rate, shared.paused)
     };
     let autostart = autostart_enabled();
     let checked = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -629,6 +673,10 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     for (index, (label, _)) in WINDS.iter().enumerate() {
         let _ = AppendMenuW(menu, checked(index == wind), CMD_WIND + index, *label);
+    }
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    for (index, (label, _)) in RATES.iter().enumerate() {
+        let _ = AppendMenuW(menu, checked(index == rate), CMD_RATE + index, *label);
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let pause_label = if paused { w!("Resume") } else { w!("Pause") };
@@ -670,6 +718,11 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             let choice = command - CMD_WIND;
             save_choice(WIND_VALUE, choice);
             shared().wind = choice;
+        }
+        _ if (CMD_RATE..CMD_RATE + RATES.len()).contains(&command) => {
+            let choice = command - CMD_RATE;
+            save_choice(RATE_VALUE, choice);
+            shared().rate = choice;
         }
         _ => {}
     }
