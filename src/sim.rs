@@ -35,7 +35,6 @@ struct Flake {
     sway: f32,
     sway_rate: f32,
     phase: f32,
-    alpha: f32,
     /// Extra speed from the mouse, fading out over time. Clumps only use x.
     push_x: f32,
     push_y: f32,
@@ -53,7 +52,6 @@ impl Flake {
             sway: rng.range(-25.0, 25.0) * scale,
             sway_rate: rng.range(1.0, 3.0),
             phase: rng.range(0.0, TAU),
-            alpha: CLUMP_ALPHA,
             push_x: 0.0,
             push_y: 0.0,
         }
@@ -152,6 +150,9 @@ pub struct Sprites {
 }
 
 impl Sprites {
+    /// How many sprites the sheet holds; `Dot::sprite` is below this.
+    pub const COUNT: usize = 2 * SIZES;
+
     pub fn new(scale: f32) -> Sprites {
         let scale = scale.max(0.5);
         let pitch = 2 * half_of_size(SIZES - 1, scale);
@@ -545,7 +546,6 @@ impl Snow {
             sway: rng.range(8.0, 28.0) * self.scale,
             sway_rate: rng.range(0.5, 1.6),
             phase: rng.range(0.0, TAU),
-            alpha: FAINTEST + (CLEAREST - FAINTEST) * depth,
             push_x: 0.0,
             push_y: 0.0,
         }
@@ -1131,7 +1131,8 @@ mod tests {
             let x = (source.left + source.right) / 2;
             let y = (source.top + source.bottom) / 2;
             let alpha = (sheet.pixels[(y * sheet.width + x) as usize] >> 24) as f32 / 255.0;
-            assert!((alpha - flake.alpha).abs() < 0.03, "{alpha} drawn, {} meant", flake.alpha);
+            let meant = FAINTEST + (CLEAREST - FAINTEST) * flake.depth;
+            assert!((alpha - meant).abs() < 0.03, "{alpha} drawn, {meant} meant");
         }
     }
 

@@ -11,6 +11,9 @@ through a pile brushes the snow off. Clicks pass through it, and it uses one sma
   wind, pauses the snow, shakes it off the windows, starts it with Windows,
   and quits. The amount and wind are remembered.
 - Only one copy runs at a time; starting it again does nothing.
+- The graphics card draws the flakes, one frame per screen refresh, and only
+  the small areas around flakes are redrawn. If snow cannot start, the reason
+  is written to `snow-error.txt` next to the program.
 - Build: `cargo build --release` on Windows.
 - Test: `cargo test`.
 - Snow missing on some window, or lying in mid-air? Run `snow.exe --windows`;

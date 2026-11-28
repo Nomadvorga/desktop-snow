@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(windows)]
+mod gpu;
 mod sim;
 #[cfg(windows)]
 mod win;

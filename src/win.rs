@@ -1,24 +1,26 @@
-//! The Windows side: one see-through, click-through, always-on-top window over
-//! the whole desktop, plus a tray icon to quit.
+//! The Windows side. The main thread owns the tray icon and its menu and
+//! keeps an eye on where the windows are. A second thread owns the
+//! see-through, click-through, always-on-top window over the whole desktop
+//! and draws the snow into it once per screen refresh.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::fmt::Write;
 use std::os::windows::ffi::OsStrExt;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, BOOL, PCWSTR, Result};
 use windows::Win32::Foundation::{
-    GetLastError, COLORREF, ERROR_ALREADY_EXISTS, FALSE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
-    TRUE, WPARAM,
+    GetLastError, COLORREF, ERROR_ALREADY_EXISTS, FALSE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE,
+    WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, GetMonitorInfoW, MonitorFromWindow, SelectObject,
-    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    DIB_RGB_COLORS, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -36,16 +38,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, EnumWindows, GetClassNameW, GetCursorPos, GetMessageW, GetSystemMetrics,
     GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible,
-    KillTimer, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
-    ShowWindow, TrackPopupMenu, UpdateLayeredWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
-    IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP,
-    WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    KillTimer, LoadIconW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
+    TrackPopupMenu, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, IDI_APPLICATION, LWA_ALPHA, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::sim::{Snow, WindowBox};
+use crate::gpu::Gpu;
+use crate::sim::{Picture, Snow, Sprites, WindowBox};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
@@ -76,34 +81,50 @@ const WIND_VALUE: PCWSTR = w!("Wind");
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("DesktopSnow");
 const RUNNING_NAME: PCWSTR = w!("Local\\DesktopSnowRunning");
-/// Windows rounds timers up to its 15.6 ms clock, so 30 gives about 32 frames a second.
-const FRAME_MS: u32 = 30;
-/// Frames between looks at where the windows are (about ten looks a second).
-const SCAN_EVERY: u32 = 3;
+/// Milliseconds between looks at where the windows are.
+const SCAN_MS: u32 = 100;
 const MAX_WINDOWS: usize = 256;
 /// A window top this close to its monitor's top edge has no room for snow.
 const MIN_GAP_ABOVE: i32 = 8;
+/// No screen refreshes faster than this, so a frame that comes sooner means
+/// the wait for the screen failed; sleeping keeps that from becoming a loop
+/// that eats a processor core and the graphics card.
+const SHORTEST_FRAME: Duration = Duration::from_micros(1500);
+const PAUSED_NAP: Duration = Duration::from_millis(50);
+const RETRY_GRAPHICS_AFTER: Duration = Duration::from_secs(1);
 
-struct App {
-    hwnd: HWND,
-    dc: HDC,
-    pixels: *mut u32,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    snow: Snow,
-    last: Instant,
-    frame: u32,
+/// What the main thread tells the drawing thread.
+struct Shared {
+    /// Front-most first, in overlay pixels; `windows_new` after each scan.
     windows: Vec<WindowBox>,
+    windows_new: bool,
     /// Indexes into `AMOUNTS` and `WINDS`.
     amount: usize,
     wind: usize,
+    shake: bool,
     paused: bool,
+    quit: bool,
+}
+
+static SHARED: Mutex<Shared> = Mutex::new(Shared {
+    windows: Vec::new(),
+    windows_new: false,
+    amount: DEFAULT_AMOUNT,
+    wind: DEFAULT_WIND,
+    shake: false,
+    paused: false,
+    quit: false,
+});
+
+fn shared() -> std::sync::MutexGuard<'static, Shared> {
+    SHARED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 thread_local! {
-    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// The main thread's list for the next window scan, reused.
+    static SCANNED: Cell<Vec<WindowBox>> = const { Cell::new(Vec::new()) };
+    /// Set on the drawing thread when the screens changed size or place.
+    static SCREENS_CHANGED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn run() -> Result<()> {
@@ -120,158 +141,260 @@ pub fn run() -> Result<()> {
             return Ok(());
         }
 
+        // A small hidden window for the tray icon. The menu needs a window
+        // that takes the keyboard for a moment, and that must not be the
+        // one that covers the screen.
         let instance = GetModuleHandleW(None)?;
-        let class_name = w!("SnowOverlay");
+        let class_name = w!("SnowTray");
         let class = WNDCLASSW {
-            lpfnWndProc: Some(window_proc),
+            lpfnWndProc: Some(tray_proc),
             hInstance: instance.into(),
             lpszClassName: class_name,
             ..Default::default()
         };
         RegisterClassW(&class);
-
-        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
-        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-
-        let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        let tray = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
             class_name,
             w!("Snow"),
             WS_POPUP,
-            x,
-            y,
-            width,
-            height,
+            0,
+            0,
+            0,
+            0,
             None,
             None,
             Some(instance.into()),
             None,
         )?;
 
-        let dc = CreateCompatibleDC(None);
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                // Negative height: top row first.
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
-        SelectObject(dc, bitmap.into());
-
-        let scale = GetDpiForSystem() as f32 / 96.0;
-        let seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(1, |time| time.subsec_nanos() ^ time.as_secs() as u32);
-        let amount = saved_choice(AMOUNT_VALUE, AMOUNTS.len(), DEFAULT_AMOUNT);
-        let wind = saved_choice(WIND_VALUE, WINDS.len(), DEFAULT_WIND);
-        let mut snow = Snow::with_density(width, height, scale, seed, AMOUNTS[amount].1);
-        snow.set_wind(WINDS[wind].1);
+        {
+            let mut shared = shared();
+            shared.amount = saved_choice(AMOUNT_VALUE, AMOUNTS.len(), DEFAULT_AMOUNT);
+            shared.wind = saved_choice(WIND_VALUE, WINDS.len(), DEFAULT_WIND);
+        }
         // Follow the program if it was moved since autostart was switched on.
         if autostart_enabled() {
             set_autostart(true);
         }
-        APP.set(Some(App {
-            hwnd,
-            dc,
-            pixels: bits.cast(),
-            x,
-            y,
-            width,
-            height,
-            snow,
-            last: Instant::now(),
-            frame: 0,
-            windows: Vec::with_capacity(MAX_WINDOWS),
-            amount,
-            wind,
-            paused: false,
-        }));
-
-        // A layered window stays invisible until its first update.
-        tick();
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        add_tray_icon(hwnd);
-        SetTimer(Some(hwnd), TIMER_ID, FRAME_MS, None);
+        scan_windows();
+        let tray_number = tray.0 as isize;
+        let drawing = thread::spawn(move || {
+            if let Err(error) = draw_snow() {
+                report_error(&error);
+                let tray = HWND(tray_number as *mut c_void);
+                let _ = PostMessageW(Some(tray), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        });
+        add_tray_icon(tray);
+        SetTimer(Some(tray), TIMER_ID, SCAN_MS, None);
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             DispatchMessageW(&message);
         }
+        shared().quit = true;
+        let _ = drawing.join();
     }
     Ok(())
 }
 
-fn tick() {
-    APP.with_borrow_mut(|app| {
-        let Some(app) = app.as_mut() else { return };
-        let now = Instant::now();
-        let dt = now.duration_since(app.last).as_secs_f32();
-        app.last = now;
+/// Leaves the reason snow could not start in `snow-error.txt` next to the
+/// program, which has no console to print to.
+fn report_error(error: &windows::core::Error) {
+    if let Ok(program) = std::env::current_exe() {
+        let _ = std::fs::write(program.with_file_name("snow-error.txt"), format!("{error}\r\n"));
+    }
+}
 
-        if app.frame % SCAN_EVERY == 0 {
-            app.windows.clear();
-            let mut scan = Scan {
-                own: app.hwnd,
-                origin: POINT { x: app.x, y: app.y },
-                windows: &mut app.windows,
-                report: None,
-            };
-            unsafe {
-                // Fails only when the scan stops early at MAX_WINDOWS.
-                let _ = EnumWindows(Some(scan_window), LPARAM(&raw mut scan as isize));
+/// Position and size of all screens together, and the display scale.
+unsafe fn screens() -> (i32, i32, i32, i32, f32) {
+    (
+        GetSystemMetrics(SM_XVIRTUALSCREEN),
+        GetSystemMetrics(SM_YVIRTUALSCREEN),
+        GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+        GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+        GetDpiForSystem() as f32 / 96.0,
+    )
+}
+
+/// The drawing thread: makes the overlay window and draws the snow into it
+/// until the main thread says to quit. Returns an error only if the snow
+/// could not be shown at all.
+unsafe fn draw_snow() -> Result<()> {
+    let instance = GetModuleHandleW(None)?;
+    let class_name = w!("SnowOverlay");
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(overlay_proc),
+        hInstance: instance.into(),
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    RegisterClassW(&class);
+
+    let (mut x, mut y, mut width, mut height, mut scale) = screens();
+    let hwnd = CreateWindowExW(
+        // No bitmap of its own: the picture comes from the graphics card.
+        WS_EX_NOREDIRECTIONBITMAP
+            | WS_EX_LAYERED
+            | WS_EX_TRANSPARENT
+            | WS_EX_TOPMOST
+            | WS_EX_TOOLWINDOW
+            | WS_EX_NOACTIVATE,
+        class_name,
+        w!("Snow"),
+        WS_POPUP,
+        x,
+        y,
+        width,
+        height,
+        None,
+        None,
+        Some(instance.into()),
+        None,
+    )?;
+    // A layered window is not on screen until it has been given an opacity.
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |time| time.subsec_nanos() ^ time.as_secs() as u32);
+    let (mut amount, mut wind) = {
+        let shared = shared();
+        (shared.amount, shared.wind)
+    };
+    let mut snow = Snow::with_density(width, height, scale, seed, AMOUNTS[amount].1);
+    snow.set_wind(WINDS[wind].1);
+    let mut picture = Picture::default();
+    let mut gpu = Some(Gpu::new(hwnd, width, height, &Sprites::new(scale))?);
+    let mut retry_graphics = Instant::now();
+    let mut windows: Vec<WindowBox> = Vec::with_capacity(MAX_WINDOWS);
+    let mut hidden = true;
+    let mut last = Instant::now();
+
+    loop {
+        let mut message = MSG::default();
+        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&message);
+        }
+
+        let (paused, shake, windows_new) = {
+            let mut shared = shared();
+            if shared.quit {
+                break;
             }
-            app.snow.set_windows(&app.windows);
-        }
-        app.frame = app.frame.wrapping_add(1);
-
-        let mut cursor = POINT::default();
-        if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
-            app.snow.set_cursor((cursor.x - app.x) as f32, (cursor.y - app.y) as f32);
-        }
-
-        let length = app.width as usize * app.height as usize;
-        // SAFETY: the DIB section holds width * height 32-bit pixels and lives
-        // as long as the process.
-        let pixels = unsafe { std::slice::from_raw_parts_mut(app.pixels, length) };
-        app.snow.frame(pixels, dt);
-
-        let position = POINT { x: app.x, y: app.y };
-        let size = SIZE { cx: app.width, cy: app.height };
-        let source = POINT::default();
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
+            if shared.amount != amount {
+                amount = shared.amount;
+                snow.set_density(AMOUNTS[amount].1);
+            }
+            if shared.wind != wind {
+                wind = shared.wind;
+                snow.set_wind(WINDS[wind].1);
+            }
+            let windows_new = std::mem::take(&mut shared.windows_new);
+            if windows_new {
+                std::mem::swap(&mut windows, &mut shared.windows);
+            }
+            (shared.paused, std::mem::take(&mut shared.shake), windows_new)
         };
-        unsafe {
-            let _ = UpdateLayeredWindow(
-                app.hwnd,
-                None,
-                Some(&position),
-                Some(&size),
-                Some(app.dc),
-                Some(&source),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
+
+        if SCREENS_CHANGED.take() && screens() != (x, y, width, height, scale) {
+            (x, y, width, height, scale) = screens();
+            let _ = SetWindowPos(hwnd, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+            snow = Snow::with_density(width, height, scale, seed, AMOUNTS[amount].1);
+            snow.set_wind(WINDS[wind].1);
+            picture = Picture::default();
+            // The window list is in the old screens' pixels; wait for the
+            // next scan.
+            windows.clear();
+            gpu = None;
+            retry_graphics = Instant::now();
+        } else if windows_new {
+            snow.set_windows(&windows);
         }
-    });
+        if shake {
+            snow.shake();
+        }
+
+        if paused != hidden {
+            hidden = paused;
+            let _ = ShowWindow(hwnd, if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
+        }
+        if paused {
+            thread::sleep(PAUSED_NAP);
+            last = Instant::now();
+            continue;
+        }
+
+        let started = Instant::now();
+        let dt = started.duration_since(last).as_secs_f32();
+        last = started;
+        let mut cursor = POINT::default();
+        if GetCursorPos(&mut cursor).is_ok() {
+            snow.set_cursor((cursor.x - x) as f32, (cursor.y - y) as f32);
+        }
+        snow.step(dt);
+
+        if gpu.is_none() && started >= retry_graphics {
+            gpu = Gpu::new(hwnd, width, height, &Sprites::new(scale)).ok();
+            snow.repaint_strips();
+            retry_graphics = started + RETRY_GRAPHICS_AFTER;
+        }
+        let drawn = match gpu.as_mut() {
+            Some(gpu) => gpu.draw(&mut snow, &mut picture).is_ok(),
+            None => true,
+        };
+        if !drawn {
+            // The graphics card went away (driver update, sleep).
+            gpu = None;
+            retry_graphics = started + RETRY_GRAPHICS_AFTER;
+        }
+
+        // Wait for the screen's next refresh, so there is one frame for
+        // each and no more.
+        if gpu.is_none() || DwmFlush().is_err() {
+            thread::sleep(PAUSED_NAP);
+        }
+        let took = started.elapsed();
+        if took < SHORTEST_FRAME {
+            thread::sleep(SHORTEST_FRAME - took);
+        }
+    }
+    drop(gpu);
+    let _ = DestroyWindow(hwnd);
+    Ok(())
+}
+
+unsafe extern "system" fn overlay_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_DISPLAYCHANGE {
+        SCREENS_CHANGED.set(true);
+    }
+    DefWindowProcW(hwnd, message, wparam, lparam)
+}
+
+/// Looks where the windows are and hands the list to the drawing thread.
+unsafe fn scan_windows() {
+    let mut windows = SCANNED.take();
+    windows.clear();
+    windows.reserve(MAX_WINDOWS);
+    let (x, y, ..) = screens();
+    let mut scan = Scan { origin: POINT { x, y }, windows: &mut windows, report: None };
+    // Fails only when the scan stops early at MAX_WINDOWS.
+    let _ = EnumWindows(Some(scan_window), LPARAM(&raw mut scan as isize));
+    {
+        let mut shared = shared();
+        std::mem::swap(&mut shared.windows, &mut windows);
+        shared.windows_new = true;
+    }
+    SCANNED.set(windows);
 }
 
 struct Scan<'a> {
-    own: HWND,
     /// Screen position of the overlay's top-left pixel.
     origin: POINT,
     windows: &'a mut Vec<WindowBox>,
@@ -285,7 +408,7 @@ unsafe extern "system" fn scan_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if scan.windows.len() >= MAX_WINDOWS {
         return FALSE;
     }
-    if hwnd == scan.own || !IsWindowVisible(hwnd).as_bool() {
+    if !IsWindowVisible(hwnd).as_bool() {
         return TRUE;
     }
     let mut rect = RECT::default();
@@ -361,7 +484,6 @@ unsafe fn report_windows() {
     let mut windows = Vec::with_capacity(MAX_WINDOWS);
     let mut report = String::from("Windows as snow sees them, front-most first:\r\n");
     let mut scan = Scan {
-        own: HWND::default(),
         origin: POINT::default(),
         windows: &mut windows,
         report: Some(&mut report),
@@ -479,30 +601,23 @@ unsafe fn set_autostart(enabled: bool) {
     );
 }
 
-/// Hides the snow and stops the clock, or brings both back.
+/// Hides the snow and stops looking at the windows, or brings both back.
 unsafe fn set_paused(hwnd: HWND, paused: bool) {
-    APP.with_borrow_mut(|app| {
-        if let Some(app) = app.as_mut() {
-            app.paused = paused;
-            app.last = Instant::now();
-        }
-    });
+    shared().paused = paused;
     if paused {
         let _ = KillTimer(Some(hwnd), TIMER_ID);
-        let _ = ShowWindow(hwnd, SW_HIDE);
     } else {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(Some(hwnd), TIMER_ID, FRAME_MS, None);
+        scan_windows();
+        SetTimer(Some(hwnd), TIMER_ID, SCAN_MS, None);
     }
 }
 
-/// Must not run while `APP` is borrowed: the menu pumps messages, so timer
-/// ticks arrive while it is open.
+/// Must not hold the lock on the shared state while the menu is open: the
+/// drawing thread takes it every frame.
 unsafe fn show_tray_menu(hwnd: HWND) {
-    let Some((amount, wind, paused)) =
-        APP.with_borrow(|app| app.as_ref().map(|app| (app.amount, app.wind, app.paused)))
-    else {
-        return;
+    let (amount, wind, paused) = {
+        let shared = shared();
+        (shared.amount, shared.wind, shared.paused)
     };
     let autostart = autostart_enabled();
     let checked = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -545,36 +660,22 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         }
         CMD_PAUSE => set_paused(hwnd, !paused),
         CMD_AUTOSTART => set_autostart(!autostart),
-        CMD_SHAKE => APP.with_borrow_mut(|app| {
-            if let Some(app) = app.as_mut() {
-                app.snow.shake();
-            }
-        }),
+        CMD_SHAKE => shared().shake = true,
         _ if (CMD_AMOUNT..CMD_AMOUNT + AMOUNTS.len()).contains(&command) => {
             let choice = command - CMD_AMOUNT;
             save_choice(AMOUNT_VALUE, choice);
-            APP.with_borrow_mut(|app| {
-                if let Some(app) = app.as_mut() {
-                    app.amount = choice;
-                    app.snow.set_density(AMOUNTS[choice].1);
-                }
-            });
+            shared().amount = choice;
         }
         _ if (CMD_WIND..CMD_WIND + WINDS.len()).contains(&command) => {
             let choice = command - CMD_WIND;
             save_choice(WIND_VALUE, choice);
-            APP.with_borrow_mut(|app| {
-                if let Some(app) = app.as_mut() {
-                    app.wind = choice;
-                    app.snow.set_wind(WINDS[choice].1);
-                }
-            });
+            shared().wind = choice;
         }
         _ => {}
     }
 }
 
-unsafe extern "system" fn window_proc(
+unsafe extern "system" fn tray_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
@@ -582,7 +683,7 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match message {
         WM_TIMER => {
-            tick();
+            scan_windows();
             LRESULT(0)
         }
         WM_TRAY => {
