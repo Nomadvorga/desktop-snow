@@ -1,8 +1,9 @@
 # Desktop snow
 
 Snow falling over the Windows desktop. It settles on top of your windows and
-the taskbar, and drops off when a window moves, changes size or closes. Clicks
-pass through it, and it uses one small dependency (the `windows` crate).
+the taskbar, and drops off when a window moves, changes size or closes. Flakes
+swerve around the mouse and follow it when it moves, and sweeping the mouse
+through a pile brushes the snow off. Clicks pass through it, and it uses one small dependency (the `windows` crate).
 
 - Run: download `snow.exe` from the latest [build](../../actions) (artifact
   `snow`) and start it. Quit from the tray icon.

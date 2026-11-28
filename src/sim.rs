@@ -34,6 +34,28 @@ struct Flake {
     sway_rate: f32,
     phase: f32,
     alpha: f32,
+    /// Extra speed from the mouse, fading out over time. Clumps only use x.
+    push_x: f32,
+    push_y: f32,
+}
+
+impl Flake {
+    /// A clump of `area` square pixels of pile snow, knocked loose at rest.
+    fn clump(x: f32, y: f32, area: f32, scale: f32, rng: &mut Rng) -> Flake {
+        Flake {
+            x,
+            y,
+            depth: 1.0,
+            radius: (area / (PI * PACK)).sqrt().clamp(0.8 * scale, 3.2 * scale),
+            fall: 0.0,
+            sway: rng.range(-25.0, 25.0) * scale,
+            sway_rate: rng.range(1.0, 3.0),
+            phase: rng.range(0.0, TAU),
+            alpha: 0.9,
+            push_x: 0.0,
+            push_y: 0.0,
+        }
+    }
 }
 
 /// A window on screen, in buffer pixels. `right` and `bottom` are exclusive.
@@ -74,6 +96,9 @@ pub struct Snow {
     piles: Vec<Pile>,
     /// Pile areas drawn by the last frame: x0, y0, x1, y1.
     drawn: Vec<(i32, i32, i32, i32)>,
+    /// Mouse position now and at the previous step.
+    cursor: Option<(f32, f32)>,
+    cursor_before: Option<(f32, f32)>,
 }
 
 /// Screen area, in 96-dpi pixels, that holds one flake.
@@ -94,6 +119,21 @@ const MAX_PILES: usize = 64;
 const MAX_LOOSE: usize = 800;
 const GRAVITY: f32 = 520.0;
 const TERMINAL_FALL: f32 = 620.0;
+/// How far from the mouse flakes feel it, in 96-dpi pixels.
+const CURSOR_REACH: f32 = 70.0;
+/// Outward push on a flake touching the mouse, in pixels per second squared.
+const CURSOR_REPEL: f32 = 900.0;
+/// How fast flakes next to a moving mouse pick up its speed, per second, and
+/// the share of that speed they end up with.
+const CURSOR_WAKE: f32 = 8.0;
+const CURSOR_WAKE_SHARE: f32 = 0.6;
+const PUSH_DECAY: f32 = 2.5;
+const MAX_CURSOR_SPEED: f32 = 3000.0;
+/// Radius of the mouse as a snow brush, in 96-dpi pixels.
+const BRUSH: f32 = 9.0;
+/// Pile area, in 96-dpi square pixels, that makes one brushed-off clump.
+const CLUMP_AREA: f32 = 16.0;
+const MAX_BRUSH_STAMPS: f32 = 24.0;
 
 impl Pile {
     /// Depth at which a column is full. Tapers at both ends and rolls a
@@ -175,22 +215,64 @@ impl Pile {
             let depth = self.heights[column];
             let x = (self.left + column as i32) as f32;
             if depth >= 1.0 && loose.len() < MAX_LOOSE && self.column(x).is_some() {
-                let radius = (depth * stride as f32 / (PI * PACK)).sqrt();
-                loose.push(Flake {
-                    x: x + rng.unit(),
-                    y: self.top as f32 - depth * rng.unit(),
-                    depth: 1.0,
-                    radius: radius.clamp(0.8 * scale, 3.2 * scale),
-                    fall: rng.range(0.0, 60.0) * scale,
-                    sway: rng.range(-25.0, 25.0) * scale,
-                    sway_rate: rng.range(1.0, 3.0),
-                    phase: rng.range(0.0, TAU),
-                    alpha: 0.9,
-                });
+                let y = self.top as f32 - depth * rng.unit();
+                let mut clump = Flake::clump(x + rng.unit(), y, depth * stride as f32, scale, rng);
+                clump.fall = rng.range(0.0, 60.0) * scale;
+                loose.push(clump);
             }
             column += stride;
         }
         self.heights.fill(0.0);
+    }
+
+    /// Knocks off the snow a round brush at `x`, `y` touches, and everything
+    /// lying on top of it, as clumps thrown along `velocity`.
+    fn brush(
+        &mut self,
+        (x, y): (f32, f32),
+        velocity: (f32, f32),
+        loose: &mut Vec<Flake>,
+        rng: &mut Rng,
+        scale: f32,
+    ) {
+        let radius = BRUSH * scale;
+        let top = self.top as f32;
+        if y - radius >= top || y + radius <= top - PILE_HEIGHT * scale {
+            return;
+        }
+        let mut carried = 0.0;
+        let mut throw = |area: f32, at: (f32, f32), rng: &mut Rng| {
+            if loose.len() < MAX_LOOSE {
+                let mut clump = Flake::clump(at.0, at.1, area, scale, rng);
+                clump.fall = velocity.1 * 0.3 - rng.range(30.0, 140.0) * scale;
+                clump.push_x = velocity.0 * 0.45 + rng.range(-50.0, 50.0) * scale;
+                loose.push(clump);
+            }
+        };
+        let mut last = (x, top);
+        for pixel in (x - radius).floor() as i32..=(x + radius).ceil() as i32 {
+            let Some(column) = self.column(pixel as f32) else { continue };
+            let across = pixel as f32 + 0.5 - x;
+            let inside = radius * radius - across * across;
+            if inside <= 0.0 {
+                continue;
+            }
+            let keep = (top - (y + inside.sqrt())).max(0.0);
+            let depth = self.heights[column];
+            if depth <= keep {
+                continue;
+            }
+            self.heights[column] = keep;
+            carried += depth - keep;
+            last = (pixel as f32 + 0.5, top - (keep + depth) / 2.0);
+            if carried >= CLUMP_AREA * scale * scale {
+                throw(carried, last, rng);
+                carried = 0.0;
+            }
+        }
+        if carried >= 1.0 {
+            throw(carried, last, rng);
+        }
     }
 }
 
@@ -233,6 +315,8 @@ impl Snow {
             loose: Vec::with_capacity(MAX_LOOSE),
             piles: Vec::with_capacity(MAX_PILES),
             drawn: Vec::with_capacity(MAX_PILES * 2),
+            cursor: None,
+            cursor_before: None,
         };
         for _ in 0..count {
             let mut flake = snow.spawn();
@@ -256,7 +340,16 @@ impl Snow {
             sway_rate: rng.range(0.5, 1.6),
             phase: rng.range(0.0, TAU),
             alpha: 0.4 + 0.55 * depth,
+            push_x: 0.0,
+            push_y: 0.0,
         }
+    }
+
+    /// Tells the snow where the mouse is, in buffer pixels. Flakes swerve
+    /// around it and follow it when it moves; moving it through a pile
+    /// brushes the snow off.
+    pub fn set_cursor(&mut self, x: f32, y: f32) {
+        self.cursor = (x.is_finite() && y.is_finite()).then_some((x, y));
     }
 
     /// Tells the snow where the windows are, front-most first. Snow settles
@@ -361,12 +454,42 @@ impl Snow {
         let width = self.width as f32;
         let height = self.height as f32;
 
+        let cursor = self.cursor;
+        let cursor_from = self.cursor_before.or(cursor);
+        self.cursor_before = cursor;
+        let mut cursor_speed = (0.0, 0.0);
+        if let (Some(now), Some(from)) = (cursor, cursor_from) {
+            if dt > 0.0 {
+                let limit = MAX_CURSOR_SPEED * scale;
+                cursor_speed.0 = ((now.0 - from.0) / dt).clamp(-limit, limit);
+                cursor_speed.1 = ((now.1 - from.1) / dt).clamp(-limit, limit);
+            }
+            self.brush_along(from, now, cursor_speed);
+        }
+        let reach = CURSOR_REACH * scale;
+        let fade = (-PUSH_DECAY * dt).exp();
+
         for index in 0..self.flakes.len() {
             let mut flake = self.flakes[index];
             let before = flake.y;
-            flake.y += flake.fall * dt;
+            if let Some((cursor_x, cursor_y)) = cursor {
+                let (away_x, away_y) = (flake.x - cursor_x, flake.y - cursor_y);
+                let distance = (away_x * away_x + away_y * away_y).sqrt().max(1.0);
+                if distance < reach {
+                    let near = (1.0 - distance / reach) * (1.0 - distance / reach);
+                    let follow = (CURSOR_WAKE * near * dt).min(1.0);
+                    let repel = CURSOR_REPEL * scale * near * dt / distance;
+                    flake.push_x += (cursor_speed.0 * CURSOR_WAKE_SHARE - flake.push_x) * follow
+                        + away_x * repel;
+                    flake.push_y += (cursor_speed.1 * CURSOR_WAKE_SHARE - flake.push_y) * follow
+                        + away_y * repel;
+                }
+            }
+            flake.push_x *= fade;
+            flake.push_y *= fade;
+            flake.y += (flake.fall + flake.push_y) * dt;
             let sway = flake.sway * (flake.phase + time * flake.sway_rate).sin();
-            flake.x += (wind * (0.5 + flake.depth) + sway) * dt;
+            flake.x += (wind * (0.5 + flake.depth) + sway + flake.push_x) * dt;
             let margin = flake.radius + 2.0;
             if flake.x < -margin {
                 flake.x += width + 2.0 * margin;
@@ -394,10 +517,13 @@ impl Snow {
             let before = flake.y;
             flake.fall = (flake.fall + GRAVITY * scale * dt).min(TERMINAL_FALL * scale);
             flake.y += flake.fall * dt;
-            flake.x += flake.sway * (flake.phase + time * flake.sway_rate).sin() * dt;
+            flake.push_x *= fade;
+            let sway = flake.sway * (flake.phase + time * flake.sway_rate).sin();
+            flake.x += (sway + flake.push_x) * dt;
 
             let margin = flake.radius + 2.0;
-            let mut gone = flake.y - margin > height || flake.x < -margin || flake.x > width + margin;
+            let mut gone =
+                flake.y - margin > height || flake.x < -margin || flake.x > width + margin;
             if !gone {
                 for pile in &mut self.piles {
                     let Some(column) = pile.hit(flake.x, before, flake.y) else { continue };
@@ -413,6 +539,24 @@ impl Snow {
             } else {
                 self.loose[index] = flake;
                 index += 1;
+            }
+        }
+    }
+
+    /// Brushes every pile along the mouse's path since the last step.
+    fn brush_along(&mut self, from: (f32, f32), to: (f32, f32), speed: (f32, f32)) {
+        let (move_x, move_y) = (to.0 - from.0, to.1 - from.1);
+        let distance = (move_x * move_x + move_y * move_y).sqrt();
+        // A mouse at rest brushes nothing, so snow can settle around it.
+        if distance < 0.5 {
+            return;
+        }
+        let stamps = (distance / (BRUSH * self.scale)).ceil().clamp(1.0, MAX_BRUSH_STAMPS);
+        for stamp in 1..=stamps as u32 {
+            let along = stamp as f32 / stamps;
+            let at = (from.0 + move_x * along, from.1 + move_y * along);
+            for pile in &mut self.piles {
+                pile.brush(at, speed, &mut self.loose, &mut self.rng, self.scale);
             }
         }
     }
@@ -690,6 +834,129 @@ mod tests {
         assert!(snow.loose.is_empty());
         snow.erase(&mut pixels);
         assert!(pixels.iter().all(|&pixel| pixel == 0));
+    }
+
+    fn loose_area(snow: &Snow) -> f32 {
+        snow.loose.iter().map(|flake| PI * flake.radius * flake.radius * PACK).sum()
+    }
+
+    /// Flakes within `radius` of a point, summed over `frames` frames.
+    fn crowd(snow: &mut Snow, pixels: &mut [u32], at: (f32, f32), radius: f32, frames: usize) -> usize {
+        let mut total = 0;
+        for _ in 0..frames {
+            snow.frame(pixels, DT);
+            total += snow
+                .flakes
+                .iter()
+                .filter(|flake| (flake.x - at.0).hypot(flake.y - at.1) < radius)
+                .count();
+        }
+        total
+    }
+
+    #[test]
+    fn flakes_swerve_around_a_resting_mouse() {
+        let at = (320.0, 180.0);
+        let mut pixels = vec![0u32; 640 * 360];
+        let mut calm = Snow::new(640, 360, 1.0, 77);
+        let without = crowd(&mut calm, &mut pixels, at, 25.0, 3000);
+
+        let mut pixels = vec![0u32; 640 * 360];
+        let mut snow = Snow::new(640, 360, 1.0, 77);
+        snow.set_cursor(at.0, at.1);
+        let with = crowd(&mut snow, &mut pixels, at, 25.0, 3000);
+        assert!(without > 200, "baseline is only {without}");
+        assert!(with * 4 < without, "{with} flake sightings near the mouse, {without} without it");
+    }
+
+    #[test]
+    fn a_moving_mouse_drags_flakes_along_and_the_push_fades() {
+        let mut snow = Snow::new(640, 360, 1.0, 5);
+        let mut pixels = vec![0u32; 640 * 360];
+        // Sweep right along the middle, fast.
+        for frame in 0..20 {
+            snow.set_cursor(20.0 + frame as f32 * 30.0, 180.0);
+            snow.frame(&mut pixels, DT);
+        }
+        let pushed: Vec<f32> = snow.flakes.iter().map(|flake| flake.push_x).collect();
+        let rightward = pushed.iter().filter(|&&push| push > 20.0).count();
+        let leftward = pushed.iter().filter(|&&push| push < -20.0).count();
+        assert!(rightward >= 3 && rightward > leftward * 2, "{rightward} right, {leftward} left");
+        let limit = MAX_CURSOR_SPEED;
+        assert!(snow.flakes.iter().all(|flake| flake.push_x.abs() < limit && flake.x.is_finite()));
+
+        snow.set_cursor(-5000.0, -5000.0);
+        for _ in 0..150 {
+            snow.frame(&mut pixels, DT);
+        }
+        assert!(snow.flakes.iter().all(|flake| flake.push_x.abs() < 1.0 && flake.push_y.abs() < 1.0));
+    }
+
+    #[test]
+    fn moving_the_mouse_through_a_pile_brushes_it_off() {
+        let (mut snow, mut pixels) = settle(&[window(1, 100, 200, 500, 300)], 5000);
+        let before = pile_area(&snow);
+        let untouched: Vec<f32> = snow.piles[0].heights[230..].to_vec();
+        assert!(snow.piles[0].heights[60..190].iter().all(|&depth| depth > 1.0));
+
+        // Sweep along the edge from x 150 to 300, just above the window top.
+        // Stepping by hand skips drawing, so start from a clean buffer.
+        snow.erase(&mut pixels);
+        snow.set_cursor(150.0, 197.0);
+        snow.step(0.0);
+        snow.set_cursor(300.0, 197.0);
+        snow.step(DT);
+        let pile = &snow.piles[0];
+        // Under the brush centre nothing above the brush's bottom survives.
+        assert!(pile.heights[50..200].iter().all(|&depth| depth <= 0.001), "{:?}", &pile.heights[50..200]);
+        let kept = pile.heights[230..].iter().zip(&untouched).all(|(now, was)| now >= was);
+        assert!(kept, "snow away from the path was lost");
+        let removed = before - pile_area(&snow);
+        let flying = loose_area(&snow);
+        assert!(removed > 800.0, "only {removed} brushed off");
+        assert!((flying - removed).abs() < removed * 0.25, "{removed} removed, {flying} flying");
+        // Thrown the way the mouse went.
+        let thrown_right = snow.loose.iter().filter(|flake| flake.push_x > 0.0).count();
+        assert!(thrown_right * 10 > snow.loose.len() * 9);
+
+        for _ in 0..300 {
+            snow.frame(&mut pixels, DT);
+        }
+        assert!(snow.loose.is_empty());
+        snow.erase(&mut pixels);
+        assert!(pixels.iter().all(|&pixel| pixel == 0));
+    }
+
+    #[test]
+    fn a_resting_mouse_brushes_nothing_and_keeps_a_clear_spot() {
+        let mut snow = Snow::new(640, 360, 1.0, 4242);
+        let mut pixels = vec![0u32; 640 * 360];
+        snow.set_windows(&[window(1, 100, 200, 500, 300)]);
+        snow.set_cursor(300.0, 196.0);
+        for _ in 0..5000 {
+            snow.frame(&mut pixels, DT);
+        }
+        assert!(snow.loose.is_empty());
+        // Flakes swerve around the mouse, so it stays clear underneath like
+        // under an umbrella, and snow settles on both sides of it.
+        let heights = &snow.piles[0].heights;
+        assert!(heights[195..205].iter().all(|&depth| depth == 0.0));
+        assert!(heights[20..120].iter().sum::<f32>() > 300.0);
+        assert!(heights[280..380].iter().sum::<f32>() > 300.0);
+    }
+
+    #[test]
+    fn a_mouse_inside_the_window_or_high_above_leaves_the_pile_alone() {
+        for y in [150.0, 215.0, 290.0] {
+            let (mut snow, _) = settle(&[window(1, 100, 200, 500, 300)], 3000);
+            let before = pile_area(&snow);
+            snow.set_cursor(120.0, y);
+            snow.step(0.0);
+            snow.set_cursor(480.0, y);
+            snow.step(0.0);
+            assert_eq!(pile_area(&snow), before, "mouse at y {y}");
+            assert!(snow.loose.is_empty());
+        }
     }
 
     #[test]

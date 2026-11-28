@@ -180,6 +180,11 @@ fn tick() {
         }
         app.frame = app.frame.wrapping_add(1);
 
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+            app.snow.set_cursor((cursor.x - app.x) as f32, (cursor.y - app.y) as f32);
+        }
+
         let length = app.width as usize * app.height as usize;
         // SAFETY: the DIB section holds width * height 32-bit pixels and lives
         // as long as the process.
