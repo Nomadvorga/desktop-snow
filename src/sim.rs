@@ -1,5 +1,7 @@
-//! Snow that knows nothing about Windows: flake motion and drawing into a
-//! premultiplied BGRA pixel buffer.
+//! Snow that knows nothing about Windows: flake motion, snow piling up on
+//! window tops, and drawing into a premultiplied BGRA pixel buffer.
+
+use std::f32::consts::{PI, TAU};
 
 struct Rng(u32);
 
@@ -34,6 +36,32 @@ struct Flake {
     alpha: f32,
 }
 
+/// A window on screen, in buffer pixels. `right` and `bottom` are exclusive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowBox {
+    pub id: usize,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    /// Snow may settle on this window's top edge. Windows that only hide
+    /// what is behind them (menus, tooltips) pass false.
+    pub ledge: bool,
+}
+
+/// Snow lying on one window's top edge.
+struct Pile {
+    id: usize,
+    left: i32,
+    right: i32,
+    top: i32,
+    /// Snow depth in pixels for every column from `left` to `right`.
+    heights: Vec<f32>,
+    /// Parts of the edge no other window covers: start and end x.
+    spans: Vec<(i32, i32)>,
+    seen: bool,
+}
+
 pub struct Snow {
     width: i32,
     height: i32,
@@ -41,11 +69,154 @@ pub struct Snow {
     time: f32,
     rng: Rng,
     flakes: Vec<Flake>,
+    /// Snow knocked off a pile, falling under gravity until it lands or leaves.
+    loose: Vec<Flake>,
+    piles: Vec<Pile>,
+    /// Pile areas drawn by the last frame: x0, y0, x1, y1.
+    drawn: Vec<(i32, i32, i32, i32)>,
 }
 
 /// Screen area, in 96-dpi pixels, that holds one flake.
 const AREA_PER_FLAKE: f32 = 7000.0;
 const MAX_STEP: f32 = 0.1;
+/// Share of flakes crossing a window top that settle; the rest fall on in
+/// front of the window so it never gets a snow-free shadow.
+const LAND_CHANCE: f32 = 0.5;
+/// Deepest a pile gets, in 96-dpi pixels.
+const PILE_HEIGHT: f32 = 12.0;
+/// Pile area one pixel of flake area turns into.
+const PACK: f32 = 1.3;
+const PILE_ALPHA: f32 = 0.94;
+/// Steepest a pile's outline gets, in pixels of height per column.
+const MAX_SLOPE: f32 = 0.6;
+const MIN_LEDGE_WIDTH: f32 = 80.0;
+const MAX_PILES: usize = 64;
+const MAX_LOOSE: usize = 800;
+const GRAVITY: f32 = 520.0;
+const TERMINAL_FALL: f32 = 620.0;
+
+impl Pile {
+    /// Depth at which a column is full. Tapers at both ends and rolls a
+    /// little along the edge so a full pile is not a flat bar.
+    fn cap(&self, column: usize, scale: f32) -> f32 {
+        let full = PILE_HEIGHT * scale;
+        let from_end = column.min(self.heights.len() - 1 - column) as f32 + 1.0;
+        let taper = (from_end / (full * 1.5)).min(1.0).sqrt();
+        let along = column as f32 / scale;
+        let offset = (self.id % 1024) as f32;
+        let lumps = 0.78 + 0.14 * (along * 0.045 + offset).sin() + 0.08 * (along * 0.17).sin();
+        full * taper * lumps
+    }
+
+    /// Column under `x`, if that part of the edge is uncovered.
+    fn column(&self, x: f32) -> Option<usize> {
+        let x = x.floor() as i32;
+        self.spans
+            .iter()
+            .any(|&(start, end)| x >= start && x < end)
+            .then(|| (x - self.left) as usize)
+    }
+
+    /// Column a flake at `x` lands in when it moves from `before` down to
+    /// `after` and crosses the snow surface there.
+    fn hit(&self, x: f32, before: f32, after: f32) -> Option<usize> {
+        let top = self.top as f32;
+        if before >= top || after < top - PILE_HEIGHT * 8.0 {
+            return None;
+        }
+        let column = self.column(x)?;
+        let surface = top - self.heights[column];
+        (before < surface && after >= surface).then_some(column)
+    }
+
+    fn has_room(&self, column: usize, scale: f32) -> bool {
+        self.heights[column] + 0.05 < self.cap(column, scale)
+    }
+
+    /// Adds `area` square pixels of snow as a small mound around `column`.
+    fn deposit(&mut self, column: usize, area: f32, scale: f32) {
+        let reach = (5.0 * scale).round().max(1.0) as isize;
+        let total = ((reach + 1) * (reach + 1)) as f32;
+        for offset in -reach..=reach {
+            let index = column as isize + offset;
+            if index < 0 || index >= self.heights.len() as isize {
+                continue;
+            }
+            let index = index as usize;
+            let weight = (reach + 1 - offset.abs()) as f32 / total;
+            let cap = self.cap(index, scale);
+            self.heights[index] = (self.heights[index] + area * weight).min(cap);
+        }
+
+        // Snow steeper than MAX_SLOPE slides to the lower neighbour, which
+        // rounds off peaks and fills narrow gaps.
+        let first = (column as isize - 2 * reach).max(0) as usize;
+        let last = (column + 2 * reach as usize).min(self.heights.len() - 1);
+        for _ in 0..3 {
+            for low in first..last {
+                let step = self.heights[low + 1] - self.heights[low];
+                if step.abs() <= MAX_SLOPE {
+                    continue;
+                }
+                let (from, to) = if step > 0.0 { (low + 1, low) } else { (low, low + 1) };
+                let room = (self.cap(to, scale) - self.heights[to]).max(0.0);
+                let slide = ((step.abs() - MAX_SLOPE) / 2.0).min(room);
+                self.heights[from] -= slide;
+                self.heights[to] += slide;
+            }
+        }
+    }
+
+    /// Turns the visible snow into falling clumps and empties the pile.
+    fn shed(&mut self, loose: &mut Vec<Flake>, rng: &mut Rng, scale: f32) {
+        let stride = (3.0 * scale).round().max(2.0) as usize;
+        let mut column = rng.next() as usize % stride;
+        while column < self.heights.len() {
+            let depth = self.heights[column];
+            let x = (self.left + column as i32) as f32;
+            if depth >= 1.0 && loose.len() < MAX_LOOSE && self.column(x).is_some() {
+                let radius = (depth * stride as f32 / (PI * PACK)).sqrt();
+                loose.push(Flake {
+                    x: x + rng.unit(),
+                    y: self.top as f32 - depth * rng.unit(),
+                    depth: 1.0,
+                    radius: radius.clamp(0.8 * scale, 3.2 * scale),
+                    fall: rng.range(0.0, 60.0) * scale,
+                    sway: rng.range(-25.0, 25.0) * scale,
+                    sway_rate: rng.range(1.0, 3.0),
+                    phase: rng.range(0.0, TAU),
+                    alpha: 0.9,
+                });
+            }
+            column += stride;
+        }
+        self.heights.fill(0.0);
+    }
+}
+
+/// Removes `from..to` from a list of spans.
+fn cut(spans: &mut Vec<(i32, i32)>, from: i32, to: i32) {
+    let mut index = 0;
+    while index < spans.len() {
+        let (start, end) = spans[index];
+        if to <= start || from >= end {
+            index += 1;
+        } else if from <= start && to >= end {
+            spans.remove(index);
+        } else if from > start && to < end {
+            spans[index] = (start, from);
+            spans.insert(index + 1, (to, end));
+            index += 2;
+        } else {
+            spans[index] = if from <= start { (to, end) } else { (start, from) };
+            index += 1;
+        }
+    }
+}
+
+fn snow_area(flake: &Flake) -> f32 {
+    PI * flake.radius * flake.radius * PACK
+}
 
 impl Snow {
     pub fn new(width: i32, height: i32, scale: f32, seed: u32) -> Self {
@@ -59,6 +230,9 @@ impl Snow {
             time: 0.0,
             rng: Rng(seed | 1),
             flakes: Vec::with_capacity(count),
+            loose: Vec::with_capacity(MAX_LOOSE),
+            piles: Vec::with_capacity(MAX_PILES),
+            drawn: Vec::with_capacity(MAX_PILES * 2),
         };
         for _ in 0..count {
             let mut flake = snow.spawn();
@@ -80,8 +254,76 @@ impl Snow {
             fall: (28.0 + 80.0 * depth) * self.scale * rng.range(0.85, 1.15),
             sway: rng.range(8.0, 28.0) * self.scale,
             sway_rate: rng.range(0.5, 1.6),
-            phase: rng.range(0.0, std::f32::consts::TAU),
+            phase: rng.range(0.0, TAU),
             alpha: 0.4 + 0.55 * depth,
+        }
+    }
+
+    /// Tells the snow where the windows are, front-most first. Snow settles
+    /// on the uncovered parts of their top edges; a window that moved,
+    /// changed size or went away drops its snow.
+    pub fn set_windows(&mut self, windows: &[WindowBox]) {
+        let reach = (PILE_HEIGHT * self.scale).ceil() as i32;
+        let min_width = (MIN_LEDGE_WIDTH * self.scale) as i32;
+        for pile in &mut self.piles {
+            pile.seen = false;
+        }
+
+        for (order, window) in windows.iter().enumerate() {
+            let fits = window.ledge
+                && window.right - window.left >= min_width
+                && window.top >= reach
+                && window.top < self.height
+                && window.right > 0
+                && window.left < self.width;
+            if !fits {
+                continue;
+            }
+            let index = match self.piles.iter().position(|pile| pile.id == window.id) {
+                Some(index) => index,
+                None if self.piles.len() < MAX_PILES => {
+                    self.piles.push(Pile {
+                        id: window.id,
+                        left: window.left,
+                        right: window.right,
+                        top: window.top,
+                        heights: vec![0.0; (window.right - window.left) as usize],
+                        spans: Vec::with_capacity(4),
+                        seen: false,
+                    });
+                    self.piles.len() - 1
+                }
+                None => continue,
+            };
+            let pile = &mut self.piles[index];
+            if pile.seen {
+                continue;
+            }
+            if (pile.left, pile.right, pile.top) != (window.left, window.right, window.top) {
+                pile.shed(&mut self.loose, &mut self.rng, self.scale);
+                pile.left = window.left;
+                pile.right = window.right;
+                pile.top = window.top;
+                pile.heights.resize((window.right - window.left) as usize, 0.0);
+            }
+            pile.seen = true;
+            pile.spans.clear();
+            pile.spans.push((window.left.max(0), window.right.min(self.width)));
+            for front in &windows[..order] {
+                if front.top < window.top && front.bottom > window.top - reach {
+                    cut(&mut pile.spans, front.left, front.right);
+                }
+            }
+        }
+
+        let mut index = 0;
+        while index < self.piles.len() {
+            if self.piles[index].seen {
+                index += 1;
+            } else {
+                self.piles[index].shed(&mut self.loose, &mut self.rng, self.scale);
+                self.piles.swap_remove(index);
+            }
         }
     }
 
@@ -95,12 +337,18 @@ impl Snow {
     }
 
     pub fn erase(&self, pixels: &mut [u32]) {
-        for flake in &self.flakes {
-            let (x0, y0, x1, y1) = self.bounds(flake);
-            for y in y0..y1 {
-                let row = (y * self.width) as usize;
-                pixels[row + x0 as usize..row + x1 as usize].fill(0);
-            }
+        for flake in self.flakes.iter().chain(&self.loose) {
+            self.clear(pixels, self.bounds(flake));
+        }
+        for &area in &self.drawn {
+            self.clear(pixels, area);
+        }
+    }
+
+    fn clear(&self, pixels: &mut [u32], (x0, y0, x1, y1): (i32, i32, i32, i32)) {
+        for y in y0..y1 {
+            let row = (y * self.width) as usize;
+            pixels[row + x0 as usize..row + x1 as usize].fill(0);
         }
     }
 
@@ -108,11 +356,14 @@ impl Snow {
         let dt = dt.clamp(0.0, MAX_STEP);
         self.time += dt;
         let time = self.time;
-        let wind = (18.0 * (time * 0.13).sin() + 9.0 * (time * 0.31 + 1.0).sin()) * self.scale;
+        let scale = self.scale;
+        let wind = (18.0 * (time * 0.13).sin() + 9.0 * (time * 0.31 + 1.0).sin()) * scale;
         let width = self.width as f32;
         let height = self.height as f32;
+
         for index in 0..self.flakes.len() {
-            let flake = &mut self.flakes[index];
+            let mut flake = self.flakes[index];
+            let before = flake.y;
             flake.y += flake.fall * dt;
             let sway = flake.sway * (flake.phase + time * flake.sway_rate).sin();
             flake.x += (wind * (0.5 + flake.depth) + sway) * dt;
@@ -122,28 +373,85 @@ impl Snow {
             } else if flake.x > width + margin {
                 flake.x -= width + 2.0 * margin;
             }
-            if flake.y - margin > height {
-                self.flakes[index] = self.spawn();
+
+            let mut gone = flake.y - margin > height;
+            if !gone {
+                for pile in &mut self.piles {
+                    let Some(column) = pile.hit(flake.x, before, flake.y) else { continue };
+                    if pile.has_room(column, scale) && self.rng.unit() < LAND_CHANCE {
+                        pile.deposit(column, snow_area(&flake), scale);
+                        gone = true;
+                        break;
+                    }
+                }
+            }
+            self.flakes[index] = if gone { self.spawn() } else { flake };
+        }
+
+        let mut index = 0;
+        while index < self.loose.len() {
+            let mut flake = self.loose[index];
+            let before = flake.y;
+            flake.fall = (flake.fall + GRAVITY * scale * dt).min(TERMINAL_FALL * scale);
+            flake.y += flake.fall * dt;
+            flake.x += flake.sway * (flake.phase + time * flake.sway_rate).sin() * dt;
+
+            let margin = flake.radius + 2.0;
+            let mut gone = flake.y - margin > height || flake.x < -margin || flake.x > width + margin;
+            if !gone {
+                for pile in &mut self.piles {
+                    let Some(column) = pile.hit(flake.x, before, flake.y) else { continue };
+                    if pile.has_room(column, scale) {
+                        pile.deposit(column, snow_area(&flake), scale);
+                        gone = true;
+                        break;
+                    }
+                }
+            }
+            if gone {
+                self.loose.swap_remove(index);
+            } else {
+                self.loose[index] = flake;
+                index += 1;
             }
         }
     }
 
-    fn draw(&self, pixels: &mut [u32]) {
-        for flake in &self.flakes {
+    fn draw(&mut self, pixels: &mut [u32]) {
+        let reach = (PILE_HEIGHT * self.scale).ceil() as i32 + 1;
+        self.drawn.clear();
+        for pile in &self.piles {
+            let top = pile.top;
+            for &(start, end) in &pile.spans {
+                self.drawn.push((start, (top - reach).max(0), end, top));
+                for x in start..end {
+                    let depth = pile.heights[(x - pile.left) as usize];
+                    if depth <= 0.0 {
+                        continue;
+                    }
+                    let whole = depth.floor() as i32;
+                    for y in (top - whole).max(0)..top {
+                        put(pixels, self.width, x, y, PILE_ALPHA);
+                    }
+                    // The topmost pixel is as see-through as the column's
+                    // leftover fraction, which keeps the outline smooth.
+                    let above = top - whole - 1;
+                    if above >= 0 {
+                        put(pixels, self.width, x, above, PILE_ALPHA * (depth - whole as f32));
+                    }
+                }
+            }
+        }
+
+        for flake in self.flakes.iter().chain(&self.loose) {
             let (x0, y0, x1, y1) = self.bounds(flake);
             for y in y0..y1 {
                 let dy = y as f32 + 0.5 - flake.y;
-                let row = (y * self.width) as usize;
                 for x in x0..x1 {
                     let dx = x as f32 + 0.5 - flake.x;
                     let distance = (dx * dx + dy * dy).sqrt();
                     let cover = (flake.radius + 0.5 - distance).clamp(0.0, 1.0);
-                    let alpha = (cover * flake.alpha * 255.0) as u32;
-                    let pixel = &mut pixels[row + x as usize];
-                    if alpha > *pixel >> 24 {
-                        // White, premultiplied: every channel equals alpha.
-                        *pixel = alpha * 0x0101_0101;
-                    }
+                    put(pixels, self.width, x, y, cover * flake.alpha);
                 }
             }
         }
@@ -160,17 +468,48 @@ impl Snow {
     }
 }
 
+/// Lays white with opacity `alpha` (0 to 1) over a pixel, keeping whatever is
+/// more opaque. White premultiplied: every channel equals alpha.
+fn put(pixels: &mut [u32], width: i32, x: i32, y: i32, alpha: f32) {
+    let alpha = (alpha * 255.0) as u32;
+    let pixel = &mut pixels[(y * width + x) as usize];
+    if alpha > *pixel >> 24 {
+        *pixel = alpha * 0x0101_0101;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DT: f32 = 0.033;
 
     fn run(width: i32, height: i32, scale: f32, frames: usize) -> (Snow, Vec<u32>) {
         let mut snow = Snow::new(width, height, scale, 12345);
         let mut pixels = vec![0u32; (width * height) as usize];
         for _ in 0..frames {
-            snow.frame(&mut pixels, 0.033);
+            snow.frame(&mut pixels, DT);
         }
         (snow, pixels)
+    }
+
+    fn window(id: usize, left: i32, top: i32, right: i32, bottom: i32) -> WindowBox {
+        WindowBox { id, left, top, right, bottom, ledge: true }
+    }
+
+    /// 640 x 360 snow that has fallen on `windows` for `frames` frames.
+    fn settle(windows: &[WindowBox], frames: usize) -> (Snow, Vec<u32>) {
+        let mut snow = Snow::new(640, 360, 1.0, 4242);
+        let mut pixels = vec![0u32; 640 * 360];
+        snow.set_windows(windows);
+        for _ in 0..frames {
+            snow.frame(&mut pixels, DT);
+        }
+        (snow, pixels)
+    }
+
+    fn pile_area(snow: &Snow) -> f32 {
+        snow.piles.iter().flat_map(|pile| &pile.heights).sum()
     }
 
     #[test]
@@ -217,7 +556,11 @@ mod tests {
             let flake = snow.spawn();
             snow.flakes.push(flake);
             let mut pixels = vec![0u32; (width * height) as usize];
-            for _ in 0..3000 {
+            for round in 0..3000 {
+                if round % 100 == 0 {
+                    let shift = round / 100;
+                    snow.set_windows(&[window(1, -40 + shift, height / 2, width + 40, height)]);
+                }
                 snow.frame(&mut pixels, 0.05);
             }
         }
@@ -227,11 +570,135 @@ mod tests {
     fn long_pauses_do_not_teleport_flakes() {
         let mut snow = Snow::new(640, 360, 1.0, 9);
         let mut pixels = vec![0u32; 640 * 360];
-        snow.frame(&mut pixels, 0.033);
+        snow.frame(&mut pixels, DT);
         let before: Vec<f32> = snow.flakes.iter().map(|flake| flake.y).collect();
         snow.frame(&mut pixels, 3600.0);
         for (flake, old) in snow.flakes.iter().zip(before) {
             assert!(flake.y - old <= 130.0 * MAX_STEP + 0.01 || flake.y < 0.0);
         }
+    }
+
+    #[test]
+    fn cut_removes_ranges_from_spans() {
+        let mut spans = vec![(0, 100)];
+        cut(&mut spans, 40, 60);
+        assert_eq!(spans, [(0, 40), (60, 100)]);
+        cut(&mut spans, -5, 10);
+        assert_eq!(spans, [(10, 40), (60, 100)]);
+        cut(&mut spans, 30, 70);
+        assert_eq!(spans, [(10, 30), (70, 100)]);
+        cut(&mut spans, 100, 200);
+        assert_eq!(spans, [(10, 30), (70, 100)]);
+        cut(&mut spans, 0, 35);
+        assert_eq!(spans, [(70, 100)]);
+        cut(&mut spans, 0, 500);
+        assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn snow_settles_on_a_window_top_and_stops_at_the_cap() {
+        let (snow, pixels) = settle(&[window(1, 100, 200, 500, 300)], 4000);
+        let pile = &snow.piles[0];
+        let filled = pile.heights.iter().filter(|&&depth| depth > 1.0).count();
+        assert!(filled > 300, "only {filled} of 400 columns hold snow");
+        for (column, &depth) in pile.heights.iter().enumerate() {
+            assert!(depth <= pile.cap(column, 1.0) + 0.001);
+            assert!(depth <= PILE_HEIGHT);
+        }
+        // The row just above the window top shows the pile, the row at the
+        // top itself belongs to the window and stays clear of pile pixels.
+        let above = &pixels[199 * 640 + 100..199 * 640 + 500];
+        let solid = (PILE_ALPHA * 255.0) as u32;
+        assert!(above.iter().filter(|&&pixel| pixel >> 24 == solid).count() > 300);
+    }
+
+    #[test]
+    fn pile_grows_slowly_enough_to_watch() {
+        let (snow, _) = settle(&[window(1, 100, 200, 500, 300)], 300);
+        let deepest = snow.piles[0].heights.iter().copied().fold(0.0, f32::max);
+        assert!(deepest > 0.0, "nothing landed in ten seconds");
+        assert!(deepest < PILE_HEIGHT * 0.6, "pile is {deepest} deep after ten seconds");
+    }
+
+    #[test]
+    fn snow_still_falls_in_front_of_windows() {
+        let (snow, _) = settle(&[window(1, 0, 100, 640, 360)], 3000);
+        let below = snow.flakes.iter().filter(|flake| flake.y > 120.0).count();
+        assert!(below > snow.flakes.len() / 4, "only {below} flakes below the window top");
+    }
+
+    #[test]
+    fn a_window_in_front_hides_part_of_the_edge() {
+        let back = window(1, 100, 200, 500, 300);
+        let front = window(2, 250, 150, 350, 320);
+        let (snow, _) = settle(&[front, back], 3000);
+        let pile = snow.piles.iter().find(|pile| pile.id == 1).unwrap();
+        assert_eq!(pile.spans, [(100, 250), (350, 500)]);
+        assert!(pile.heights[160..240].iter().all(|&depth| depth == 0.0));
+        assert!(pile.heights[20..140].iter().any(|&depth| depth > 1.0));
+        // The front window sits above and gets its own pile.
+        let front_pile = snow.piles.iter().find(|pile| pile.id == 2).unwrap();
+        assert_eq!(front_pile.spans, [(250, 350)]);
+    }
+
+    #[test]
+    fn windows_that_cannot_hold_snow_get_no_pile() {
+        let mut snow = Snow::new(640, 360, 1.0, 1);
+        snow.set_windows(&[
+            window(1, 0, 0, 640, 360),
+            window(2, 0, 5, 640, 360),
+            window(3, 100, 200, 150, 300),
+            window(4, 700, 200, 900, 300),
+            window(5, 100, 400, 500, 500),
+            WindowBox { ledge: false, ..window(6, 100, 200, 500, 300) },
+        ]);
+        assert!(snow.piles.is_empty());
+    }
+
+    #[test]
+    fn moving_a_window_drops_its_snow() {
+        let (mut snow, mut pixels) = settle(&[window(1, 100, 100, 500, 150)], 4000);
+        let lying = pile_area(&snow);
+        assert!(lying > 1000.0, "pile area {lying}");
+
+        snow.set_windows(&[window(1, 300, 240, 700, 290)]);
+        assert_eq!(pile_area(&snow), 0.0);
+        assert!(snow.loose.len() > 50, "only {} clumps", snow.loose.len());
+        let pile = &snow.piles[0];
+        assert_eq!((pile.left, pile.top, pile.spans.as_slice()), (300, 240, &[(300, 640)][..]));
+
+        for _ in 0..200 {
+            snow.frame(&mut pixels, DT);
+        }
+        assert!(snow.loose.is_empty(), "{} clumps never came down", snow.loose.len());
+        // Clumps that fell onto the window's new place landed there.
+        assert!(snow.piles[0].heights[..200].iter().any(|&depth| depth > 2.0));
+        snow.erase(&mut pixels);
+        assert!(pixels.iter().all(|&pixel| pixel == 0));
+    }
+
+    #[test]
+    fn closing_a_window_drops_its_snow_and_forgets_the_pile() {
+        let (mut snow, mut pixels) = settle(&[window(1, 100, 100, 500, 150)], 4000);
+        snow.set_windows(&[]);
+        assert!(snow.piles.is_empty());
+        assert!(snow.loose.len() > 50);
+        assert!(snow.loose.len() <= MAX_LOOSE);
+        for _ in 0..200 {
+            snow.frame(&mut pixels, DT);
+        }
+        assert!(snow.loose.is_empty());
+        snow.erase(&mut pixels);
+        assert!(pixels.iter().all(|&pixel| pixel == 0));
+    }
+
+    #[test]
+    fn a_still_window_keeps_its_snow_across_updates() {
+        let boxes = [window(1, 100, 200, 500, 300)];
+        let (mut snow, _) = settle(&boxes, 2000);
+        let lying = pile_area(&snow);
+        snow.set_windows(&boxes);
+        assert_eq!(pile_area(&snow), lying);
+        assert!(snow.loose.is_empty());
     }
 }
