@@ -14,7 +14,8 @@ through a pile brushes the snow off. Clicks pass through it, and it uses one sma
 - The graphics card draws the flakes. The tray menu sets how many frames a
   second: 60 to start with, up to one for every refresh of the screen. Each
   frame costs the same, so fewer frames mean less work for the processor and
-  the graphics card. If snow cannot start, the reason is written to
+  the graphics card. Point at the tray icon to see how many frames a second
+  it really draws and how much of the processor it takes. If snow cannot start, the reason is written to
   `snow-error.txt` next to the program.
 - Build: `cargo build --release` on Windows.
 - Test: `cargo test`.

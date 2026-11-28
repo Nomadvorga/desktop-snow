@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, BOOL, PCWSTR, Result};
 use windows::Win32::Foundation::{
-    GetLastError, COLORREF, ERROR_ALREADY_EXISTS, FALSE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE,
-    WPARAM,
+    GetLastError, COLORREF, ERROR_ALREADY_EXISTS, FALSE, FILETIME, HWND, LPARAM, LRESULT, POINT,
+    RECT, TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmFlush, DwmGetCompositionTimingInfo, DwmGetWindowAttribute, DWMWA_CLOAKED,
@@ -28,12 +28,13 @@ use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ,
     RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetProcessTimes};
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -51,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::gpu::Gpu;
-use crate::sim::{Snow, Sprites, WindowBox};
+use crate::sim::{Picture, Snow, Sprites, WindowBox};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
@@ -105,7 +106,9 @@ const MIN_GAP_ABOVE: i32 = 8;
 const SHORTEST_FRAME: Duration = Duration::from_micros(1500);
 const PAUSED_NAP: Duration = Duration::from_millis(50);
 const RETRY_GRAPHICS_AFTER: Duration = Duration::from_secs(1);
-const ASK_REFRESH_RATE_EVERY: Duration = Duration::from_secs(1);
+const COUNT_FRAMES_FOR: Duration = Duration::from_secs(1);
+/// Window scans between two updates of the tray icon's tooltip.
+const SCANS_PER_TOOLTIP: u32 = 20;
 
 /// What the main thread tells the drawing thread.
 struct Shared {
@@ -119,6 +122,19 @@ struct Shared {
     shake: bool,
     paused: bool,
     quit: bool,
+    /// What the drawing thread reports back, about once a second.
+    drawing: Drawing,
+}
+
+/// How the drawing went lately, for the tray icon's tooltip.
+#[derive(Clone, Copy)]
+struct Drawing {
+    frames_a_second: f32,
+    screen_refreshes_a_second: f32,
+    flakes: usize,
+    /// Only the areas around the flakes were handed to Windows, not the
+    /// whole screen.
+    in_parts: bool,
 }
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
@@ -130,6 +146,12 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
     shake: false,
     paused: false,
     quit: false,
+    drawing: Drawing {
+        frames_a_second: 0.0,
+        screen_refreshes_a_second: 0.0,
+        flakes: 0,
+        in_parts: false,
+    },
 });
 
 fn shared() -> std::sync::MutexGuard<'static, Shared> {
@@ -141,6 +163,10 @@ thread_local! {
     static SCANNED: Cell<Vec<WindowBox>> = const { Cell::new(Vec::new()) };
     /// Set on the drawing thread when the screens changed size or place.
     static SCREENS_CHANGED: Cell<bool> = const { Cell::new(false) };
+    /// Main thread: window scans since the tooltip was last updated, and
+    /// when that was and how much processor time the program had used.
+    static SCANS: Cell<u32> = const { Cell::new(0) };
+    static USED: Cell<Option<(Instant, u64)>> = const { Cell::new(None) };
 }
 
 pub fn run() -> Result<()> {
@@ -236,7 +262,7 @@ unsafe fn screens() -> (i32, i32, i32, i32, f32) {
 }
 
 /// How many times a second the screen is refreshed, as the window manager
-/// counts it.
+/// counts it, or 0 if it does not say.
 unsafe fn refresh_rate() -> f32 {
     let mut timing =
         DWM_TIMING_INFO { cbSize: size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
@@ -246,7 +272,7 @@ unsafe fn refresh_rate() -> f32 {
             return rate.uiNumerator as f32 / rate.uiDenominator as f32;
         }
     }
-    60.0
+    0.0
 }
 
 /// The drawing thread: makes the overlay window and draws the snow into it
@@ -296,13 +322,14 @@ unsafe fn draw_snow() -> Result<()> {
     };
     let mut snow = Snow::with_density(width, height, scale, seed, AMOUNTS[amount].1);
     snow.set_wind(WINDS[wind].1);
+    let mut picture = Picture::default();
     let mut gpu = Some(Gpu::new(hwnd, width, height, &Sprites::new(scale))?);
     let mut retry_graphics = Instant::now();
     let mut windows: Vec<WindowBox> = Vec::with_capacity(MAX_WINDOWS);
     let mut hidden = true;
     let mut last = Instant::now();
-    let mut refresh = refresh_rate();
-    let mut refresh_asked = last;
+    let mut frames = 0u32;
+    let mut counted_from = last;
 
     loop {
         let mut message = MSG::default();
@@ -335,6 +362,7 @@ unsafe fn draw_snow() -> Result<()> {
             let _ = SetWindowPos(hwnd, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
             snow = Snow::with_density(width, height, scale, seed, AMOUNTS[amount].1);
             snow.set_wind(WINDS[wind].1);
+            picture = Picture::default();
             // The window list is in the old screens' pixels; wait for the
             // next scan.
             windows.clear();
@@ -372,7 +400,7 @@ unsafe fn draw_snow() -> Result<()> {
             retry_graphics = started + RETRY_GRAPHICS_AFTER;
         }
         let drawn = match gpu.as_mut() {
-            Some(gpu) => gpu.draw(&mut snow).is_ok(),
+            Some(gpu) => gpu.draw(&mut snow, &mut picture).is_ok(),
             None => true,
         };
         if !drawn {
@@ -385,23 +413,38 @@ unsafe fn draw_snow() -> Result<()> {
             thread::sleep(PAUSED_NAP);
             continue;
         }
-        // Wait for the screen: one frame for each refresh, or for every
-        // few of them when fewer frames are asked for.
-        if started.duration_since(refresh_asked) >= ASK_REFRESH_RATE_EVERY {
-            refresh = refresh_rate();
-            refresh_asked = started;
+        frames += 1;
+        let counted = started.duration_since(counted_from);
+        if counted >= COUNT_FRAMES_FOR {
+            shared().drawing = Drawing {
+                frames_a_second: frames as f32 / counted.as_secs_f32(),
+                screen_refreshes_a_second: refresh_rate(),
+                flakes: picture.dots.len(),
+                in_parts: gpu.as_ref().is_some_and(|gpu| gpu.in_parts),
+            };
+            frames = 0;
+            counted_from = started;
         }
-        let refreshes = if rate > 0.0 { (refresh / rate).round().max(1.0) as u32 } else { 1 };
+
+        // Wait for the screen: one frame for each refresh, or for every
+        // few of them when fewer frames are asked for. The clock decides
+        // how many, not what Windows says the refresh rate is.
+        let frame = if rate > 0.0 { Duration::from_secs_f32(1.0 / rate) } else { Duration::ZERO };
         let mut since = started;
-        for _ in 0..refreshes {
+        loop {
             if DwmFlush().is_err() {
                 thread::sleep(PAUSED_NAP);
             }
-            let took = since.elapsed();
-            if took < SHORTEST_FRAME {
-                thread::sleep(SHORTEST_FRAME - took);
+            let mut refresh = since.elapsed();
+            if refresh < SHORTEST_FRAME {
+                thread::sleep(SHORTEST_FRAME - refresh);
+                refresh = SHORTEST_FRAME;
             }
             since = Instant::now();
+            // Stop at the refresh nearest to the frame's time.
+            if since.duration_since(started) + refresh / 2 >= frame {
+                break;
+            }
         }
     }
     drop(gpu);
@@ -580,10 +623,50 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data.uCallbackMessage = WM_TRAY;
     data.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
-    for (slot, unit) in data.szTip.iter_mut().zip("Snow".encode_utf16()) {
+    set_tip(&mut data, "Snow");
+    let _ = Shell_NotifyIconW(NIM_ADD, &data);
+}
+
+/// Puts `text` in the tooltip, cut to what fits with its closing zero.
+fn set_tip(data: &mut NOTIFYICONDATAW, text: &str) {
+    data.szTip.fill(0);
+    let room = data.szTip.len() - 1;
+    for (slot, unit) in data.szTip[..room].iter_mut().zip(text.encode_utf16()) {
         *slot = unit;
     }
-    let _ = Shell_NotifyIconW(NIM_ADD, &data);
+}
+
+/// Share of the whole processor, all cores together, that this program
+/// used since the last call, in percent. None on the first call.
+unsafe fn processor_share() -> Option<f32> {
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user).ok()?;
+    // In units of 100 nanoseconds.
+    let ticks = |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    let used = ticks(times[2]) + ticks(times[3]);
+    let now = Instant::now();
+    let (before, used_before) = USED.replace(Some((now, used)))?;
+    let cores = thread::available_parallelism().map_or(1, |cores| cores.get()) as f32;
+    let passed = now.duration_since(before).as_secs_f32() * 1e7 * cores;
+    (passed > 0.0).then(|| (used - used_before) as f32 / passed * 100.0)
+}
+
+/// Shows in the tray icon's tooltip what the snow costs: how many frames a
+/// second it draws and how much of the processor it takes.
+unsafe fn update_tooltip(hwnd: HWND) {
+    let drawing = shared().drawing;
+    let Some(share) = processor_share() else { return };
+    let mut text = format!("Snow: {:.0} frames a second", drawing.frames_a_second);
+    if drawing.screen_refreshes_a_second > 0.0 {
+        let _ = write!(text, " on a {:.0} Hz screen", drawing.screen_refreshes_a_second);
+    }
+    let _ = write!(text, ", {share:.1}% of the processor, {} flakes", drawing.flakes);
+    text.push_str(if drawing.in_parts { ", drawn in parts" } else { ", drawn whole" });
+    let mut data = tray_icon(hwnd);
+    data.uFlags = NIF_TIP;
+    set_tip(&mut data, &text);
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
 }
 
 /// A menu choice saved in the registry, or `fallback` if none or not valid.
@@ -650,6 +733,11 @@ unsafe fn set_paused(hwnd: HWND, paused: bool) {
     shared().paused = paused;
     if paused {
         let _ = KillTimer(Some(hwnd), TIMER_ID);
+        let mut data = tray_icon(hwnd);
+        data.uFlags = NIF_TIP;
+        set_tip(&mut data, "Snow: paused");
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        USED.set(None);
     } else {
         scan_windows();
         SetTimer(Some(hwnd), TIMER_ID, SCAN_MS, None);
@@ -737,6 +825,11 @@ unsafe extern "system" fn tray_proc(
     match message {
         WM_TIMER => {
             scan_windows();
+            let scans = SCANS.get() + 1;
+            SCANS.set(scans % SCANS_PER_TOOLTIP);
+            if scans == SCANS_PER_TOOLTIP {
+                update_tooltip(hwnd);
+            }
             LRESULT(0)
         }
         WM_TRAY => {
